@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	defaultAddress = "localhost:17618"
+	defaultAddress = "localhost:17619"
 	stateFile      = "work/companion-state.json"
 )
 
@@ -174,11 +174,13 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /api/git/pick", s.pickGit)
 	mux.HandleFunc("POST /api/git/remove", s.removeGit)
 	mux.HandleFunc("POST /api/git/disconnect", s.disconnectGit)
+	mux.HandleFunc("GET /api/git/today", s.getGitToday)
 	mux.HandleFunc("GET /api/docs/status", s.getDocsStatus)
 	mux.HandleFunc("POST /api/docs/connect", s.connectDocs)
 	mux.HandleFunc("POST /api/docs/pick", s.pickDocs)
 	mux.HandleFunc("POST /api/docs/remove", s.removeDocs)
 	mux.HandleFunc("POST /api/docs/disconnect", s.disconnectDocs)
+	mux.HandleFunc("GET /api/docs/today", s.getDocsToday)
 	return s.cors(mux)
 }
 

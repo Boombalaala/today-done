@@ -51,8 +51,58 @@ type FeishuToday = {
     noteReadable: boolean;
   }>;
 };
+type ActivityReadError = { root: string; message: string };
+type GitToday = {
+  date: string;
+  repositories: Array<{
+    root: string;
+    name: string;
+    branch: string;
+    commits: Array<{
+      hash: string;
+      shortHash: string;
+      subject: string;
+      author: string;
+      committedAt: string;
+      files: number;
+      insertions: number;
+      deletions: number;
+    }>;
+    changedFiles: string[];
+    worktreeInsertions: number;
+    worktreeDeletions: number;
+  }>;
+  errors: ActivityReadError[];
+};
+type DocsToday = {
+  date: string;
+  documents: Array<{
+    root: string;
+    path: string;
+    title: string;
+    extension: string;
+    modifiedAt: string;
+  }>;
+  errors: ActivityReadError[];
+};
+type ReadResult<T> = { data: T; error?: never } | { data?: never; error: Error };
 
-const companionBaseUrl = "http://localhost:17618";
+const companionBaseUrl = "http://localhost:17619";
+
+async function readCompanion<T>(path: string): Promise<T> {
+  const response = await fetch(`${companionBaseUrl}${path}`);
+  const payload = await response.json() as T & { error?: { message?: string } };
+  if (!response.ok) throw new Error(payload.error?.message ?? "读取本地数据失败");
+  return payload;
+}
+
+async function settleRead<T>(promise: Promise<T>): Promise<ReadResult<T>> {
+  try {
+    return { data: await promise };
+  } catch (error) {
+    return { error: error as Error };
+  }
+}
 
 const sections: Array<{ id: SectionId; label: string; note: string }> = [
   { id: "completed", label: "今天完成", note: "有明确完成证据的事项" },
@@ -316,6 +366,62 @@ function reportFromFeishu(data: FeishuToday) {
   return { realItems: [...meetingItems, ...taskItems], calendarCandidates };
 }
 
+function gitStats(files: number, insertions: number, deletions: number) {
+  const fileText = `${files} 个文件`;
+  if (insertions === 0 && deletions === 0) return fileText;
+  return `${fileText}，+${insertions} / -${deletions}`;
+}
+
+function reportFromGit(data: GitToday) {
+  const realItems: ReportItem[] = [];
+  for (const repository of data.repositories) {
+    for (const commit of repository.commits) {
+      realItems.push({
+        id: `git-commit-${commit.hash}`,
+        section: "output",
+        title: `提交“${commit.subject}”`,
+        detail: `${repository.name} · ${repository.branch} 分支 · ${gitStats(commit.files, commit.insertions, commit.deletions)}`,
+        confidence: "high",
+        evidence: [
+          { source: "Git commit", text: `${commit.shortHash} · ${commit.author} · ${formatFeishuTime(commit.committedAt)}` },
+          { source: "Git diff", text: gitStats(commit.files, commit.insertions, commit.deletions) },
+        ],
+        included: true,
+      });
+    }
+    if (repository.changedFiles.length > 0) {
+      const shownFiles = repository.changedFiles.slice(0, 5).join("、");
+      const remaining = repository.changedFiles.length - 5;
+      realItems.push({
+        id: `git-worktree-${repository.root}`,
+        section: "next",
+        title: `继续处理 ${repository.name} 中尚未提交的 ${repository.changedFiles.length} 个文件`,
+        detail: `${repository.branch} 分支仍有工作区修改，尚无完成证据。`,
+        confidence: "medium",
+        evidence: [
+          { source: "Git 工作区", text: `${shownFiles}${remaining > 0 ? ` 等 ${repository.changedFiles.length} 个文件` : ""}` },
+          { source: "Git diff", text: gitStats(repository.changedFiles.length, repository.worktreeInsertions, repository.worktreeDeletions) },
+        ],
+        included: true,
+      });
+    }
+  }
+  return realItems;
+}
+
+function candidatesFromDocs(data: DocsToday) {
+  return data.documents.map<CandidateItem>((document) => ({
+    id: `docs-${document.root}-${document.path}`,
+    section: "output",
+    title: `可能更新了《${document.title}》`,
+    detail: `${formatFeishuTime(document.modifiedAt)} 修改了 ${document.path}；当前只读取了文件元数据。`,
+    confidence: "low",
+    evidence: [{ source: "工作文档", text: `${document.path} 的修改时间为 ${formatFeishuTime(document.modifiedAt)}` }],
+    included: false,
+    reason: "只有修改时间，尚未读取正文差异",
+  }));
+}
+
 export default function Home() {
   const [stage, setStage] = useState<AppStage>("idle");
   const [sources, setSources] = useState<Source[]>(baseSources);
@@ -424,7 +530,7 @@ export default function Home() {
 
   const includedCount = useMemo(() => items.filter((item) => item.included).length, [items]);
   const connectionCount = useMemo(() => sources.filter((source) => source.state === "connected" || source.state === "read").length, [sources]);
-  const canGenerateReport = Boolean(feishuStatus?.connected);
+  const canGenerateReport = connectionCount > 0;
 
   async function previewSampleReport() {
     if (stage === "collecting") return;
@@ -578,26 +684,61 @@ export default function Home() {
   }
 
   async function generateRealReport() {
-    if (!feishuStatus?.connected) {
+    if (connectionCount === 0) {
       setActiveSourceId("feishu");
       return;
     }
     setStage("collecting");
     setExpandedEvidence([]);
     setCandidateOpen(false);
-    setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "reading" } : source));
+    const connected = {
+      feishu: Boolean(feishuStatus?.connected),
+      git: Boolean(gitStatus?.connected),
+      docs: Boolean(docsStatus?.connected),
+    };
+    setSources((current) => current.map((source) => connected[source.id as keyof typeof connected] ? { ...source, state: "reading" } : source));
     try {
-      const response = await fetch(`${companionBaseUrl}/api/feishu/today`);
-      const payload = await response.json() as FeishuToday & { error?: { message?: string } };
-      if (!response.ok) throw new Error(payload.error?.message ?? "读取飞书失败");
-      const { realItems, calendarCandidates } = reportFromFeishu(payload);
+      const [feishuResult, gitResult, docsResult] = await Promise.all([
+        connected.feishu ? settleRead(readCompanion<FeishuToday>("/api/feishu/today")) : Promise.resolve(null),
+        connected.git ? settleRead(readCompanion<GitToday>("/api/git/today")) : Promise.resolve(null),
+        connected.docs ? settleRead(readCompanion<DocsToday>("/api/docs/today")) : Promise.resolve(null),
+      ]);
+      const realItems: ReportItem[] = [];
+      const realCandidates: CandidateItem[] = [];
+      const failedSources: string[] = [];
+      let successfulSources = 0;
+
+      if (feishuResult?.data) {
+        const { realItems: feishuItems, calendarCandidates } = reportFromFeishu(feishuResult.data);
+        realItems.push(...feishuItems);
+        realCandidates.push(...calendarCandidates);
+        successfulSources++;
+      } else if (feishuResult?.error) failedSources.push("飞书");
+      if (gitResult?.data) {
+        realItems.push(...reportFromGit(gitResult.data));
+        successfulSources++;
+        if (gitResult.data.errors.length > 0) failedSources.push("部分 Git 仓库");
+      } else if (gitResult?.error) failedSources.push("Git");
+      if (docsResult?.data) {
+        realCandidates.push(...candidatesFromDocs(docsResult.data));
+        successfulSources++;
+        if (docsResult.data.errors.length > 0) failedSources.push("部分文档目录");
+      } else if (docsResult?.error) failedSources.push("工作文档");
+
+      if (successfulSources === 0) throw new Error("已连接的数据源暂时都无法读取");
       setItems(realItems);
-      setCandidates(calendarCandidates);
-      setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "read" } : source));
+      setCandidates(realCandidates);
+      setSources((current) => current.map((source) => {
+        if (!connected[source.id as keyof typeof connected]) return source;
+        const failed = source.id === "feishu" ? Boolean(feishuResult?.error) : source.id === "git" ? Boolean(gitResult?.error) : Boolean(docsResult?.error);
+        return { ...source, state: failed ? "error" : "read" };
+      }));
       setStage("review");
-      setToast(`已读取真实飞书数据：${payload.meetings.length} 场实际参会，${payload.calendar.length} 个日程，${payload.tasks.length} 个待办`);
+      const commitCount = gitResult?.data?.repositories.reduce((total, repository) => total + repository.commits.length, 0) ?? 0;
+      const documentCount = docsResult?.data?.documents.length ?? 0;
+      setToast(`已读取 ${successfulSources} 个数据源：${commitCount} 个提交，${documentCount} 个文档活动${failedSources.length ? `；${failedSources.join("、")}读取不完整` : ""}`);
     } catch (error) {
-      setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "error" } : source));
+      setSources((current) => current.map((source) => connected[source.id as keyof typeof connected] ? { ...source, state: "error" } : source));
       setStage("idle");
       setToast((error as Error).message);
     }

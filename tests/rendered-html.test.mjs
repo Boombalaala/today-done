@@ -55,11 +55,15 @@ test("keeps the product metadata and responsive safeguards", async () => {
   assert.match(page, /\/api\/feishu\/today/);
   assert.match(page, /\/api\/git\/status/);
   assert.match(page, /\/api\/docs\/status/);
+  assert.match(page, /\/api\/git\/today/);
+  assert.match(page, /\/api\/docs\/today/);
   assert.match(page, /connectLocalSource/);
   assert.match(page, /同意并连接/);
   assert.match(page, /选择 Git 仓库/);
   assert.match(page, /添加此路径/);
   assert.match(page, /本轮尚未读取提交或文档内容/);
+  assert.match(page, /只有修改时间，尚未读取正文差异/);
+  assert.match(page, /尚未提交的/);
   assert.match(page, /日历预约不等于实际参加/);
   assert.doesNotMatch(page, /state: "ready"/);
   assert.match(page, /navigator\.clipboard/);
