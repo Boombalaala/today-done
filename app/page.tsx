@@ -709,7 +709,7 @@ export default function Home() {
       if (!response.ok) throw new Error(payload.error?.message ?? "保存授权范围失败");
       updateLocalSourceStatus(id, payload);
       setPathInputs((current) => ({ ...current, [id]: "" }));
-      setToast(`${id === "git" ? "Git 仓库" : "工作文档文件夹"}已加入白名单`);
+      setToast(id === "git" ? "你已经成功链接 Git 仓库" : "你已经成功链接工作文档文件夹");
     } catch (error) {
       const previous = getLocalSourceStatus(id);
       if (previous) updateLocalSourceStatus(id, previous);
@@ -1120,7 +1120,7 @@ export default function Home() {
               <strong>明确不读取</strong>
               <p>{activeSource.boundary}</p>
             </div>
-            <div className="connection-status" role="status">
+            <div className={`connection-status ${activeSource.id === "feishu" ? (feishuStatus?.connected ? "connection-status-success" : "") : (activeLocalStatus?.connected ? "connection-status-success" : "")}`} role="status">
               <span aria-hidden="true" />
               {activeSource.id === "feishu" ? (
                 <div>
@@ -1129,8 +1129,8 @@ export default function Home() {
                 </div>
               ) : (
                 <div>
-                  <strong>{!helperAvailable ? "本地数据助手未启动" : activeLocalStatus?.connected ? `已授权 ${activeLocalStatus.roots.length} 个目录` : "当前未授权目录"}</strong>
-                  <small>{!helperAvailable ? "请先启动本机只读数据助手。" : activeLocalStatus?.connected ? "授权范围已保存在本机；本轮尚未读取提交或文档内容。" : "添加目录后只保存白名单，不会立刻扫描内容。"}</small>
+                  <strong>{!helperAvailable ? "本地数据助手未启动" : activeLocalStatus?.connected ? `你已经成功链接${activeLocalSourceId === "git" ? " Git 仓库" : "工作文档"}` : "当前未授权目录"}</strong>
+                  <small>{!helperAvailable ? "请先启动本机只读数据助手。" : activeLocalStatus?.connected ? `授权已保存在本机，当前共 ${activeLocalStatus.roots.length} 个${activeLocalSourceId === "git" ? "仓库" : "文档目录"}；连接成功不代表已读取内容。` : "添加目录后只保存白名单，不会立刻扫描内容。"}</small>
                 </div>
               )}
             </div>
