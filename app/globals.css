@@ -363,6 +363,23 @@ a:focus-visible {
 
 .report-board { overflow: hidden; }
 .report-heading { padding: 42px 44px 34px; border-bottom: 1px solid var(--line); }
+.day-overview {
+  max-width: 720px;
+  margin: 18px 0 0;
+  border-left: 3px solid var(--blue);
+  color: var(--ink-soft);
+  padding: 2px 0 2px 14px;
+  font-size: 16px;
+  line-height: 1.7;
+}
+.day-overview span {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--blue);
+  font-size: 11px;
+  font-weight: 760;
+  letter-spacing: 0.06em;
+}
 .report-state {
   display: inline-flex;
   min-height: 34px;

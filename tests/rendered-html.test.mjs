@@ -68,6 +68,9 @@ test("keeps the product metadata and responsive safeguards", async () => {
   assert.match(page, /commitMergeWindow/);
   assert.match(page, /累计 Git diff/);
   assert.match(page, /个提交合并为/);
+  assert.match(page, /function buildDayOverview/);
+  assert.match(page, /一句话总览/);
+  assert.match(page, /今天主要推进了/);
   assert.match(page, /日历预约不等于实际参加/);
   assert.doesNotMatch(page, /state: "ready"/);
   assert.match(page, /navigator\.clipboard/);

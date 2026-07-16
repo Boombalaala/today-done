@@ -274,8 +274,41 @@ function displayDate(date = new Date()) {
   }).format(date);
 }
 
+function overviewTopic(title: string) {
+  return title
+    .replace(/^(完成|提交)/, "")
+    .replace(/[。.]$/, "")
+    .trim();
+}
+
+function buildDayOverview(items: ReportItem[]) {
+  const included = items.filter((item) => item.included);
+  const primaryTopics = included
+    .filter((item) => item.section === "output" || item.section === "completed")
+    .map((item) => overviewTopic(item.title))
+    .filter((topic, index, topics) => topic && topics.indexOf(topic) === index)
+    .slice(0, 3);
+  const collaboration = included.find((item) => item.section === "collaboration");
+
+  if (primaryTopics.length > 0) {
+    const collaborationText = collaboration && primaryTopics.length < 3 ? `，并${collaboration.title.replace(/[。.]$/, "")}` : "";
+    return `今天主要推进了${primaryTopics.join("、")}${collaborationText}。`;
+  }
+  if (collaboration) {
+    return `今天主要参与了${collaboration.title.replace(/^参加/, "").replace(/[。.]$/, "")}。`;
+  }
+  const nextTopics = included
+    .filter((item) => item.section === "next")
+    .map((item) => overviewTopic(item.title).replace(/^继续处理/, ""))
+    .slice(0, 3);
+  if (nextTopics.length > 0) {
+    return `今天主要梳理并继续推进了${nextTopics.join("、")}。`;
+  }
+  return "今天暂时没有足够证据生成一句话总览。";
+}
+
 function reportToText(items: ReportItem[]) {
-  const lines = [`今天干了啥 · ${displayDate()}`, ""];
+  const lines = [`今天干了啥 · ${displayDate()}`, buildDayOverview(items), ""];
   for (const section of sections) {
     const sectionItems = items.filter((item) => item.section === section.id && item.included);
     lines.push(section.label);
@@ -600,6 +633,7 @@ export default function Home() {
   }, []);
 
   const includedCount = useMemo(() => items.filter((item) => item.included).length, [items]);
+  const dayOverview = useMemo(() => buildDayOverview(items), [items]);
   const connectionCount = useMemo(() => sources.filter((source) => source.state === "connected" || source.state === "read").length, [sources]);
   const canGenerateReport = connectionCount > 0;
 
@@ -973,6 +1007,7 @@ export default function Home() {
             <div>
               <p className="eyebrow">今日草稿</p>
               <h2 id="report-title">{includedCount} 项工作，等你最后确认</h2>
+              <p className="day-overview"><span>一句话总览</span>{dayOverview}</p>
             </div>
             <span className={`report-state report-state-${stage}`}>{stage === "confirmed" ? "已确认" : "待确认"}</span>
           </div>
