@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 type SectionId = "completed" | "output" | "collaboration" | "blocker" | "next";
 type Confidence = "high" | "medium" | "low";
 type AppStage = "idle" | "collecting" | "review" | "confirmed";
-type SourceState = "ready" | "collecting" | "done" | "error";
+type SourceState = "disconnected" | "previewing" | "previewed" | "error";
 
 type Evidence = { source: string; text: string };
 type ReportItem = {
@@ -22,6 +22,8 @@ type Source = {
   id: string;
   name: string;
   detail: string;
+  permissions: string[];
+  boundary: string;
   state: SourceState;
 };
 
@@ -34,10 +36,30 @@ const sections: Array<{ id: SectionId; label: string; note: string }> = [
 ];
 
 const baseSources: Source[] = [
-  { id: "calendar", name: "飞书日历", detail: "预约与实际会议", state: "ready" },
-  { id: "tasks", name: "飞书任务", detail: "完成、延期与待办", state: "ready" },
-  { id: "git", name: "Git", detail: "提交与工作区改动", state: "ready" },
-  { id: "docs", name: "工作文档", detail: "白名单文档变化", state: "ready" },
+  {
+    id: "feishu",
+    name: "飞书",
+    detail: "日历、任务与参会记录",
+    permissions: ["会议标题、时间与本人参会情况", "今天完成、新增、延期和阻塞的任务", "存在纪要时，只提取明确决策与待办"],
+    boundary: "不读取私聊、群聊正文、邮件或联系人通讯录。",
+    state: "disconnected",
+  },
+  {
+    id: "git",
+    name: "Git",
+    detail: "你主动添加的工作目录",
+    permissions: ["今天的 commit、分支和未提交 Diff", "变更文件名与增删行统计", "已关联仓库的 PR 标题与状态"],
+    boundary: "不扫描整台电脑，只读取你逐个添加的工作目录。",
+    state: "disconnected",
+  },
+  {
+    id: "docs",
+    name: "工作文档",
+    detail: "白名单文档与文件夹",
+    permissions: ["今天创建或修改的文档标题", "文档修改时间与所属白名单", "判断产出时再次询问正文权限"],
+    boundary: "默认不读取完整正文，也不会访问白名单之外的文件。",
+    state: "disconnected",
+  },
 ];
 
 const sampleItems: ReportItem[] = [
@@ -147,10 +169,10 @@ const confidenceLabels: Record<Confidence, string> = {
   low: "低可信",
 };
 const stateLabels: Record<SourceState, string> = {
-  ready: "待读取",
-  collecting: "读取中",
-  done: "已完成",
-  error: "读取失败",
+  disconnected: "未连接",
+  previewing: "示例读取中",
+  previewed: "示例数据",
+  error: "连接失败",
 };
 const delay = (duration: number) => new Promise((resolve) => window.setTimeout(resolve, duration));
 
@@ -198,7 +220,9 @@ export default function Home() {
   const [editingTitle, setEditingTitle] = useState("");
   const [editingDetail, setEditingDetail] = useState("");
   const [toast, setToast] = useState("");
-  const storageKey = `today-did:${localDateKey()}`;
+  const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
+  const storageKey = `today-did:v2:${localDateKey()}`;
+  const activeSource = baseSources.find((source) => source.id === activeSourceId) ?? null;
 
   useEffect(() => {
     const timeout = window.setTimeout(() => {
@@ -213,7 +237,7 @@ export default function Home() {
         setStage(parsed.stage === "confirmed" ? "confirmed" : "review");
         setItems(parsed.items);
         setCandidates(parsed.candidates);
-        setSources(baseSources.map((source) => ({ ...source, state: "done" })));
+        setSources(baseSources.map((source) => ({ ...source, state: "previewed" })));
       } catch {
         window.localStorage.removeItem(storageKey);
       }
@@ -235,9 +259,18 @@ export default function Home() {
     return () => window.clearTimeout(timeout);
   }, [toast]);
 
+  useEffect(() => {
+    if (!activeSourceId) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setActiveSourceId(null);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [activeSourceId]);
+
   const includedCount = useMemo(() => items.filter((item) => item.included).length, [items]);
 
-  async function generateReport() {
+  async function previewSampleReport() {
     if (stage === "collecting") return;
     setStage("collecting");
     setSources(baseSources);
@@ -245,16 +278,16 @@ export default function Home() {
     setCandidateOpen(false);
 
     for (const source of baseSources) {
-      setSources((current) => current.map((item) => item.id === source.id ? { ...item, state: "collecting" } : item));
+      setSources((current) => current.map((item) => item.id === source.id ? { ...item, state: "previewing" } : item));
       await delay(420);
-      setSources((current) => current.map((item) => item.id === source.id ? { ...item, state: "done" } : item));
+      setSources((current) => current.map((item) => item.id === source.id ? { ...item, state: "previewed" } : item));
     }
 
     await delay(480);
     setItems(sampleItems);
     setCandidates(sampleCandidates);
     setStage("review");
-    setToast("今日草稿已生成，请快速确认中可信内容");
+    setToast("示例草稿已生成；没有读取你的真实数据");
   }
 
   function toggleEvidence(id: string) {
@@ -342,37 +375,45 @@ export default function Home() {
           </p>
         </div>
         <div className="hero-action">
-          <button className="primary-button" type="button" onClick={generateReport} disabled={stage === "collecting"}>
-            {stage === "collecting" ? "正在整理今天…" : stage === "idle" ? "生成今日总结" : "重新生成总结"}
+          <button className="primary-button" type="button" onClick={() => setActiveSourceId("feishu")}>
+            连接数据源
           </button>
-          <p className="privacy-note">只读数据 · 默认本地保存 · 不自动发送</p>
+          <button className="secondary-button" type="button" onClick={previewSampleReport} disabled={stage === "collecting"}>
+            {stage === "collecting" ? "正在生成示例…" : stage === "idle" ? "查看示例总结" : "重新预览示例"}
+          </button>
+          <p className="privacy-note">当前 0/3 已连接 · 示例不会读取真实数据</p>
         </div>
       </section>
 
       <section className="source-strip" aria-label="数据源状态">
         {sources.map((source) => (
           <div className={`source-item source-${source.state}`} key={source.id}>
-            <span className="source-state" aria-hidden="true" />
-            <span>
-              <strong>{source.name}</strong>
-              <small>{stage === "collecting" ? stateLabels[source.state] : source.detail}</small>
+            <span className="source-summary">
+              <span className="source-state" aria-hidden="true" />
+              <span>
+                <strong>{source.name}</strong>
+                <small>{source.state === "disconnected" ? source.detail : stateLabels[source.state]}</small>
+              </span>
             </span>
+            <button type="button" onClick={() => setActiveSourceId(source.id)} aria-label={`查看${source.name}授权范围`}>
+              {source.state === "disconnected" ? "查看权限" : "说明"}
+            </button>
           </div>
         ))}
       </section>
 
       {stage === "idle" ? (
-        <section className="empty-board" aria-labelledby="empty-title">
+        <section className="empty-board permission-board" aria-labelledby="empty-title">
           <div className="paper-mark" aria-hidden="true">01</div>
           <div>
-            <p className="eyebrow">今天的工作纸还空着</p>
-            <h2 id="empty-title">点击一次，先生成一份可靠草稿。</h2>
-            <p>预约但未参加的会议、只有修改时间的文档、单纯逾期的任务，都不会被夸大成成果。</p>
+            <p className="eyebrow">先决定哪些事实可以被读取</p>
+            <h2 id="empty-title">每个数据源，单独授权。</h2>
+            <p>飞书、Git 和工作文档互不捆绑。你可以只连接其中一项，也可以随时撤销；未连接的数据不会出现在总结里。</p>
           </div>
-          <ol className="mini-steps" aria-label="生成步骤">
-            <li><span>1</span>收集事实</li>
-            <li><span>2</span>合并同类事项</li>
-            <li><span>3</span>由你最终确认</li>
+          <ol className="mini-steps" aria-label="授权原则">
+            <li><span>1</span>只读最小范围</li>
+            <li><span>2</span>正文再次询问</li>
+            <li><span>3</span>草稿不自动发送</li>
           </ol>
         </section>
       ) : stage === "collecting" ? (
@@ -393,7 +434,7 @@ export default function Home() {
             ))}
             <div className="progress-row progress-summary">
               <span>生成日报</span>
-              <span>{sources.every((source) => source.state === "done") ? "整理中" : "等待中"}</span>
+              <span>{sources.every((source) => source.state === "previewed") ? "整理中" : "等待中"}</span>
             </div>
           </div>
         </section>
@@ -529,6 +570,38 @@ export default function Home() {
         <span>今天干了啥 · 可靠草稿，不替你编故事</span>
         <span>数据保留 30 天</span>
       </footer>
+
+      {activeSource ? (
+        <div className="permission-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setActiveSourceId(null);
+        }}>
+          <section className="permission-dialog" role="dialog" aria-modal="true" aria-labelledby="permission-title" aria-describedby="permission-description">
+            <div className="permission-dialog-heading">
+              <div>
+                <p className="eyebrow">连接前确认 · 只读</p>
+                <h2 id="permission-title">{activeSource.name}会提供什么？</h2>
+              </div>
+              <button className="dialog-close" type="button" onClick={() => setActiveSourceId(null)} aria-label="关闭授权说明">关闭</button>
+            </div>
+            <p id="permission-description" className="permission-intro">只有你主动连接后才会开始读取。第一版申请的最小范围如下：</p>
+            <ul className="permission-list">
+              {activeSource.permissions.map((permission) => <li key={permission}>{permission}</li>)}
+            </ul>
+            <div className="permission-boundary">
+              <strong>明确不读取</strong>
+              <p>{activeSource.boundary}</p>
+            </div>
+            <div className="connection-status" role="status">
+              <span aria-hidden="true" />
+              <div><strong>当前未连接</strong><small>真实授权连接器将在下一开发步骤接通；现在不会读取任何真实数据。</small></div>
+            </div>
+            <div className="permission-actions">
+              <button className="primary-button" type="button" disabled>开始只读授权</button>
+              <button className="quiet-button" type="button" onClick={() => setActiveSourceId(null)}>暂不连接</button>
+            </div>
+          </section>
+        </div>
+      ) : null}
       <div className={`toast ${toast ? "toast-visible" : ""}`} role="status" aria-live="polite">{toast}</div>
     </main>
   );
