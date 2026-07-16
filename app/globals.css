@@ -652,6 +652,8 @@ a:focus-visible {
 
 .permission-dialog {
   width: min(620px, 100%);
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
   border: 1px solid rgba(255, 255, 255, 0.72);
   border-radius: 24px;
   background: var(--surface);
@@ -725,7 +727,75 @@ a:focus-visible {
 .connection-status > div { display: flex; flex-direction: column; }
 .connection-status strong { font-size: 13px; }
 .connection-status small { color: var(--ink-faint); font-size: 12px; line-height: 1.55; }
-.permission-actions { display: flex; gap: 10px; margin-top: 22px; }
+.path-authorizer {
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--surface);
+  padding: 16px;
+}
+.path-authorizer > label {
+  display: block;
+  margin-bottom: 7px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
+}
+.path-field { display: flex; align-items: stretch; gap: 8px; }
+.path-field input {
+  min-width: 0;
+  min-height: 48px;
+  flex: 1;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  padding: 10px 12px;
+  font-size: 14px;
+}
+.path-field input::placeholder { color: var(--ink-faint); }
+.path-field .quiet-button { min-height: 48px; flex: 0 0 auto; padding: 10px 14px; }
+.path-helper,
+.authorized-empty { margin: 7px 0 0; color: var(--ink-faint); font-size: 12px; }
+.authorized-roots {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.authorized-roots li {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  padding: 4px 4px 4px 11px;
+}
+.authorized-roots code {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  color: var(--ink-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.authorized-roots button {
+  min-width: 52px;
+  min-height: 44px;
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--red);
+  font-size: 12px;
+  font-weight: 700;
+}
+.authorized-roots button:hover:not(:disabled) { background: #fbecea; }
+.permission-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
 .permission-actions .primary-button { flex: 1; }
 .permission-actions .quiet-button { min-height: 52px; padding-right: 16px; padding-left: 16px; }
 .permission-actions .danger-button { color: var(--red); }
@@ -795,6 +865,8 @@ a:focus-visible {
   .permission-dialog-heading { gap: 12px; }
   .permission-actions { flex-direction: column; }
   .permission-actions .quiet-button { width: 100%; }
+  .path-field { flex-direction: column; }
+  .path-field .quiet-button { width: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,17 @@ type fakeRunner struct {
 	meetingSearch string
 	meetingDetail string
 	noteDetail    string
+}
+
+type fakeProcessRunner struct {
+	gitRoot string
+}
+
+func (f fakeProcessRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	if name == "git" && len(args) >= 4 && args[len(args)-2] == "rev-parse" && args[len(args)-1] == "--show-toplevel" {
+		return []byte(f.gitRoot + "\n"), nil
+	}
+	return []byte{}, nil
 }
 
 func (f fakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
@@ -105,5 +118,91 @@ func TestRejectsNonLocalOrigin(t *testing.T) {
 	srv.routes().ServeHTTP(recorder, req)
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("expected forbidden, got %d", recorder.Code)
+	}
+}
+
+func TestLocalSourceAuthorizationPreservesIndependentState(t *testing.T) {
+	root := t.TempDir()
+	gitRoot := filepath.Join(root, "repo")
+	docsRoot := filepath.Join(root, "docs")
+	if err := os.MkdirAll(gitRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(docsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &server{
+		runner:    fakeRunner{},
+		process:   fakeProcessRunner{gitRoot: gitRoot},
+		statePath: filepath.Join(root, "state.json"),
+	}
+	if err := srv.saveState(localState{FeishuConsent: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	gitRecorder := httptest.NewRecorder()
+	gitRequest := httptest.NewRequest(http.MethodPost, "/api/git/connect", strings.NewReader(`{"path":`+strconv.Quote(gitRoot)+`}`))
+	srv.routes().ServeHTTP(gitRecorder, gitRequest)
+	if gitRecorder.Code != http.StatusOK {
+		t.Fatalf("git connect failed: %d %s", gitRecorder.Code, gitRecorder.Body.String())
+	}
+
+	docsRecorder := httptest.NewRecorder()
+	docsRequest := httptest.NewRequest(http.MethodPost, "/api/docs/connect", strings.NewReader(`{"path":`+strconv.Quote(docsRoot)+`}`))
+	srv.routes().ServeHTTP(docsRecorder, docsRequest)
+	if docsRecorder.Code != http.StatusOK {
+		t.Fatalf("docs connect failed: %d %s", docsRecorder.Code, docsRecorder.Body.String())
+	}
+
+	state, err := srv.loadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.FeishuConsent || len(state.GitRoots) != 1 || len(state.DocRoots) != 1 {
+		t.Fatalf("authorization state was not preserved independently: %#v", state)
+	}
+
+	removeRecorder := httptest.NewRecorder()
+	removeRequest := httptest.NewRequest(http.MethodPost, "/api/git/remove", strings.NewReader(`{"path":`+strconv.Quote(gitRoot)+`}`))
+	srv.routes().ServeHTTP(removeRecorder, removeRequest)
+	if removeRecorder.Code != http.StatusOK {
+		t.Fatalf("git remove failed: %d %s", removeRecorder.Code, removeRecorder.Body.String())
+	}
+	state, err = srv.loadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.GitRoots) != 0 || len(state.DocRoots) != 1 || !state.FeishuConsent {
+		t.Fatalf("removing git root changed unrelated authorization: %#v", state)
+	}
+}
+
+func TestLocalSourceRejectsRelativeAndNonGitPaths(t *testing.T) {
+	root := t.TempDir()
+	srv := &server{
+		runner:    fakeRunner{},
+		process:   fakeProcessRunner{},
+		statePath: filepath.Join(root, "state.json"),
+	}
+
+	for _, path := range []string{"relative/path", root} {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/api/git/connect", strings.NewReader(`{"path":`+strconv.Quote(path)+`}`))
+		srv.routes().ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("expected %q to be rejected, got %d: %s", path, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+func TestLocalSourceStatusUsesEmptyArray(t *testing.T) {
+	status := newLocalSourceStatus(nil)
+	data, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{"connected":false,"roots":[]}` {
+		t.Fatalf("expected a stable empty roots array, got %s", data)
 	}
 }

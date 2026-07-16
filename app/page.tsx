@@ -32,6 +32,11 @@ type FeishuStatus = {
   userName?: string;
   missingScopes?: string[];
 };
+type LocalSourceId = "git" | "docs";
+type LocalSourceStatus = {
+  connected: boolean;
+  roots: string[];
+};
 type FeishuToday = {
   date: string;
   calendar: Array<{ id: string; summary: string; start: string; end: string; rsvp?: string }>;
@@ -324,10 +329,15 @@ export default function Home() {
   const [toast, setToast] = useState("");
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [feishuStatus, setFeishuStatus] = useState<FeishuStatus | null>(null);
+  const [gitStatus, setGitStatus] = useState<LocalSourceStatus | null>(null);
+  const [docsStatus, setDocsStatus] = useState<LocalSourceStatus | null>(null);
+  const [pathInputs, setPathInputs] = useState<Record<LocalSourceId, string>>({ git: "", docs: "" });
   const [helperAvailable, setHelperAvailable] = useState(false);
   const [connectionBusy, setConnectionBusy] = useState(false);
   const storageKey = `today-did:v2:${localDateKey()}`;
   const activeSource = baseSources.find((source) => source.id === activeSourceId) ?? null;
+  const activeLocalSourceId = activeSourceId === "git" || activeSourceId === "docs" ? activeSourceId : null;
+  const activeLocalStatus = activeLocalSourceId === "git" ? gitStatus : activeLocalSourceId === "docs" ? docsStatus : null;
 
   useEffect(() => {
     const timeout = window.setTimeout(() => {
@@ -342,7 +352,6 @@ export default function Home() {
         setStage(parsed.stage === "confirmed" ? "confirmed" : "review");
         setItems(parsed.items);
         setCandidates(parsed.candidates);
-        setSources(baseSources);
       } catch {
         window.localStorage.removeItem(storageKey);
       }
@@ -375,30 +384,47 @@ export default function Home() {
 
   useEffect(() => {
     const controller = new AbortController();
-    async function loadFeishuStatus() {
+    async function loadSourceStatuses() {
       try {
-        const response = await fetch(`${companionBaseUrl}/api/feishu/status`, { signal: controller.signal });
-        if (!response.ok) throw new Error("status failed");
-        const status = await response.json() as FeishuStatus;
+        const [feishuResponse, gitResponse, docsResponse] = await Promise.all([
+          fetch(`${companionBaseUrl}/api/feishu/status`, { signal: controller.signal }),
+          fetch(`${companionBaseUrl}/api/git/status`, { signal: controller.signal }),
+          fetch(`${companionBaseUrl}/api/docs/status`, { signal: controller.signal }),
+        ]);
+        if (!gitResponse.ok || !docsResponse.ok) throw new Error("status failed");
+        const [feishu, git, docs] = await Promise.all([
+          feishuResponse.ok ? feishuResponse.json() as Promise<FeishuStatus> : Promise.resolve(null),
+          gitResponse.json() as Promise<LocalSourceStatus>,
+          docsResponse.json() as Promise<LocalSourceStatus>,
+        ]);
         setHelperAvailable(true);
-        setFeishuStatus(status);
-        setSources((current) => current.map((source) => source.id === "feishu" ? {
+        setFeishuStatus(feishu);
+        setGitStatus(git);
+        setDocsStatus(docs);
+        setSources((current) => current.map((source) => ({
           ...source,
-          state: status.connected ? "connected" : "disconnected",
-        } : source));
+          state: source.id === "feishu"
+            ? (feishu?.connected ? "connected" : feishu ? "disconnected" : "error")
+            : source.id === "git"
+              ? (git.connected ? "connected" : "disconnected")
+              : (docs.connected ? "connected" : "disconnected"),
+        })));
       } catch (error) {
         if ((error as Error).name !== "AbortError") {
           setHelperAvailable(false);
           setFeishuStatus(null);
+          setGitStatus(null);
+          setDocsStatus(null);
         }
       }
     }
-    void loadFeishuStatus();
+    void loadSourceStatuses();
     return () => controller.abort();
   }, []);
 
   const includedCount = useMemo(() => items.filter((item) => item.included).length, [items]);
   const connectionCount = useMemo(() => sources.filter((source) => source.state === "connected" || source.state === "read").length, [sources]);
+  const canGenerateReport = Boolean(feishuStatus?.connected);
 
   async function previewSampleReport() {
     if (stage === "collecting") return;
@@ -468,6 +494,82 @@ export default function Home() {
       setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "disconnected" } : source));
       setActiveSourceId(null);
       setToast("已断开本工具与飞书的连接；飞书账号登录态未被注销");
+    } catch (error) {
+      setToast((error as Error).message);
+    } finally {
+      setConnectionBusy(false);
+    }
+  }
+
+  function updateLocalSourceStatus(id: LocalSourceId, status: LocalSourceStatus) {
+    if (id === "git") setGitStatus(status);
+    else setDocsStatus(status);
+    setSources((current) => current.map((source) => source.id === id ? {
+      ...source,
+      state: status.connected ? "connected" : "disconnected",
+    } : source));
+  }
+
+  function getLocalSourceStatus(id: LocalSourceId) {
+    return id === "git" ? gitStatus : docsStatus;
+  }
+
+  async function connectLocalSource(id: LocalSourceId, mode: "pick" | "manual") {
+    const path = pathInputs[id].trim();
+    if (mode === "manual" && !path) {
+      setToast("请先输入文件夹的绝对路径");
+      return;
+    }
+    setConnectionBusy(true);
+    setSources((current) => current.map((source) => source.id === id ? { ...source, state: "checking" } : source));
+    try {
+      const response = await fetch(`${companionBaseUrl}/api/${id}/${mode === "pick" ? "pick" : "connect"}`, {
+        method: "POST",
+        headers: mode === "manual" ? { "Content-Type": "application/json" } : undefined,
+        body: mode === "manual" ? JSON.stringify({ path }) : undefined,
+      });
+      const payload = await response.json() as LocalSourceStatus & { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? "保存授权范围失败");
+      updateLocalSourceStatus(id, payload);
+      setPathInputs((current) => ({ ...current, [id]: "" }));
+      setToast(`${id === "git" ? "Git 仓库" : "工作文档文件夹"}已加入白名单`);
+    } catch (error) {
+      const previous = getLocalSourceStatus(id);
+      if (previous) updateLocalSourceStatus(id, previous);
+      else setSources((current) => current.map((source) => source.id === id ? { ...source, state: "error" } : source));
+      setToast((error as Error).message);
+    } finally {
+      setConnectionBusy(false);
+    }
+  }
+
+  async function removeLocalRoot(id: LocalSourceId, path: string) {
+    setConnectionBusy(true);
+    try {
+      const response = await fetch(`${companionBaseUrl}/api/${id}/remove`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      const payload = await response.json() as LocalSourceStatus & { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? "撤销授权失败");
+      updateLocalSourceStatus(id, payload);
+      setToast("已撤销该目录的授权");
+    } catch (error) {
+      setToast((error as Error).message);
+    } finally {
+      setConnectionBusy(false);
+    }
+  }
+
+  async function disconnectLocalSource(id: LocalSourceId) {
+    setConnectionBusy(true);
+    try {
+      const response = await fetch(`${companionBaseUrl}/api/${id}/disconnect`, { method: "POST" });
+      const payload = await response.json() as LocalSourceStatus & { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? "断开连接失败");
+      updateLocalSourceStatus(id, payload);
+      setToast(`已撤销全部${id === "git" ? " Git 仓库" : "工作文档"}授权`);
     } catch (error) {
       setToast((error as Error).message);
     } finally {
@@ -586,8 +688,8 @@ export default function Home() {
           </p>
         </div>
         <div className="hero-action">
-          <button className="primary-button" type="button" onClick={connectionCount > 0 ? generateRealReport : () => setActiveSourceId("feishu")} disabled={stage === "collecting"}>
-            {stage === "collecting" ? "正在整理今天…" : connectionCount > 0 ? "生成今日总结" : "连接数据源"}
+          <button className="primary-button" type="button" onClick={canGenerateReport ? generateRealReport : () => setActiveSourceId("feishu")} disabled={stage === "collecting"}>
+            {stage === "collecting" ? "正在整理今天…" : canGenerateReport ? "生成今日总结" : connectionCount > 0 ? "继续连接数据源" : "连接数据源"}
           </button>
           <button className="secondary-button" type="button" onClick={previewSampleReport} disabled={stage === "collecting"}>
             {stage === "collecting" ? "正在生成示例…" : stage === "idle" ? "查看示例总结" : "重新预览示例"}
@@ -810,9 +912,43 @@ export default function Home() {
                   <small>{!helperAvailable ? "请先启动本机只读数据助手。" : feishuStatus?.connected ? "仅本工具可读取已说明的日历与任务范围。" : feishuStatus?.authenticated ? "点击“同意并连接”后，才会保存本工具的本地授权选择。" : "完成最小只读授权后，点击“重新检查授权”。"}</small>
                 </div>
               ) : (
-                <div><strong>当前未连接</strong><small>这一数据源将在下一阶段接入，现在不会读取任何真实数据。</small></div>
+                <div>
+                  <strong>{!helperAvailable ? "本地数据助手未启动" : activeLocalStatus?.connected ? `已授权 ${activeLocalStatus.roots.length} 个目录` : "当前未授权目录"}</strong>
+                  <small>{!helperAvailable ? "请先启动本机只读数据助手。" : activeLocalStatus?.connected ? "授权范围已保存在本机；本轮尚未读取提交或文档内容。" : "添加目录后只保存白名单，不会立刻扫描内容。"}</small>
+                </div>
               )}
             </div>
+            {activeLocalSourceId ? (
+              <div className="path-authorizer">
+                <label htmlFor={`${activeLocalSourceId}-path`}>{activeLocalSourceId === "git" ? "Git 仓库" : "工作文档文件夹"}绝对路径</label>
+                <div className="path-field">
+                  <input
+                    id={`${activeLocalSourceId}-path`}
+                    type="text"
+                    inputMode="text"
+                    autoComplete="off"
+                    value={pathInputs[activeLocalSourceId]}
+                    onChange={(event) => setPathInputs((current) => ({ ...current, [activeLocalSourceId]: event.target.value }))}
+                    placeholder={activeLocalSourceId === "git" ? "/Users/你的名字/work/project" : "/Users/你的名字/Documents/work"}
+                    aria-describedby={`${activeLocalSourceId}-path-help`}
+                  />
+                  <button className="quiet-button" type="button" onClick={() => void connectLocalSource(activeLocalSourceId, "manual")} disabled={connectionBusy || !helperAvailable}>添加此路径</button>
+                </div>
+                <p className="path-helper" id={`${activeLocalSourceId}-path-help`}>
+                  {activeLocalSourceId === "git" ? "子目录会自动归一到仓库根目录。" : "只授权这个文件夹，不自动扩展到它的上级目录。"}
+                </p>
+                {activeLocalStatus?.roots.length ? (
+                  <ul className="authorized-roots" aria-label="已授权目录">
+                    {activeLocalStatus.roots.map((root) => (
+                      <li key={root}>
+                        <code title={root}>{root}</code>
+                        <button type="button" onClick={() => void removeLocalRoot(activeLocalSourceId, root)} disabled={connectionBusy} aria-label={`撤销 ${root} 的授权`}>撤销</button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : <p className="authorized-empty">还没有授权任何目录。</p>}
+              </div>
+            ) : null}
             <div className="permission-actions">
               {activeSource.id === "feishu" ? (
                 feishuStatus?.connected ? (
@@ -830,8 +966,14 @@ export default function Home() {
                 )
               ) : (
                 <>
-                  <button className="primary-button" type="button" disabled>下一阶段接入</button>
-                  <button className="quiet-button" type="button" onClick={() => setActiveSourceId(null)}>暂不连接</button>
+                  <button className="primary-button" type="button" onClick={() => activeLocalSourceId && void connectLocalSource(activeLocalSourceId, "pick")} disabled={connectionBusy || !helperAvailable}>
+                    {connectionBusy ? "正在处理…" : activeLocalSourceId === "git" ? "选择 Git 仓库" : "选择文档文件夹"}
+                  </button>
+                  {activeLocalStatus?.connected ? (
+                    <button className="quiet-button danger-button" type="button" onClick={() => activeLocalSourceId && void disconnectLocalSource(activeLocalSourceId)} disabled={connectionBusy}>全部断开</button>
+                  ) : (
+                    <button className="quiet-button" type="button" onClick={() => setActiveSourceId(null)}>暂不连接</button>
+                  )}
                 </>
               )}
             </div>

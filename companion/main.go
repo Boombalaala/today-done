@@ -34,7 +34,13 @@ type commandRunner interface {
 	Run(ctx context.Context, args ...string) ([]byte, error)
 }
 
+type processRunner interface {
+	Run(ctx context.Context, name string, args ...string) ([]byte, error)
+}
+
 type larkRunner struct{}
+
+type localProcessRunner struct{}
 
 func (larkRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "lark-cli", args...)
@@ -49,12 +55,24 @@ func (larkRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
 	return output, nil
 }
 
+func (localProcessRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("%s failed: %w: %s", name, err, strings.TrimSpace(string(output)))
+	}
+	return output, nil
+}
+
 type localState struct {
-	FeishuConsent bool `json:"feishuConsent"`
+	FeishuConsent bool     `json:"feishuConsent"`
+	GitRoots      []string `json:"gitRoots,omitempty"`
+	DocRoots      []string `json:"docRoots,omitempty"`
 }
 
 type server struct {
 	runner    commandRunner
+	process   processRunner
 	statePath string
 	mu        sync.Mutex
 }
@@ -112,6 +130,15 @@ type todayResponse struct {
 	Meetings []meetingItem `json:"meetings"`
 }
 
+type localSourceStatus struct {
+	Connected bool     `json:"connected"`
+	Roots     []string `json:"roots"`
+}
+
+type pathRequest struct {
+	Path string `json:"path"`
+}
+
 func main() {
 	address := os.Getenv("TODAY_DID_COMPANION_ADDR")
 	if address == "" {
@@ -122,7 +149,7 @@ func main() {
 		statePath = stateFile
 	}
 
-	srv := &server{runner: larkRunner{}, statePath: statePath}
+	srv := &server{runner: larkRunner{}, process: localProcessRunner{}, statePath: statePath}
 	httpServer := &http.Server{
 		Addr:              address,
 		Handler:           srv.routes(),
@@ -142,6 +169,16 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /api/feishu/connect", s.connectFeishu)
 	mux.HandleFunc("POST /api/feishu/disconnect", s.disconnectFeishu)
 	mux.HandleFunc("GET /api/feishu/today", s.getFeishuToday)
+	mux.HandleFunc("GET /api/git/status", s.getGitStatus)
+	mux.HandleFunc("POST /api/git/connect", s.connectGit)
+	mux.HandleFunc("POST /api/git/pick", s.pickGit)
+	mux.HandleFunc("POST /api/git/remove", s.removeGit)
+	mux.HandleFunc("POST /api/git/disconnect", s.disconnectGit)
+	mux.HandleFunc("GET /api/docs/status", s.getDocsStatus)
+	mux.HandleFunc("POST /api/docs/connect", s.connectDocs)
+	mux.HandleFunc("POST /api/docs/pick", s.pickDocs)
+	mux.HandleFunc("POST /api/docs/remove", s.removeDocs)
+	mux.HandleFunc("POST /api/docs/disconnect", s.disconnectDocs)
 	return s.cors(mux)
 }
 
@@ -197,7 +234,9 @@ func (s *server) connectFeishu(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "MISSING_SCOPES", "飞书授权缺少日历或任务只读权限")
 		return
 	}
-	if err := s.saveState(localState{FeishuConsent: true}); err != nil {
+	state, _ := s.loadState()
+	state.FeishuConsent = true
+	if err := s.saveState(state); err != nil {
 		writeError(w, http.StatusInternalServerError, "STATE_WRITE_FAILED", "无法保存本机授权选择")
 		return
 	}
@@ -206,11 +245,147 @@ func (s *server) connectFeishu(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) disconnectFeishu(w http.ResponseWriter, _ *http.Request) {
-	if err := s.saveState(localState{}); err != nil {
+	state, _ := s.loadState()
+	state.FeishuConsent = false
+	if err := s.saveState(state); err != nil {
 		writeError(w, http.StatusInternalServerError, "STATE_WRITE_FAILED", "无法更新本机授权选择")
 		return
 	}
 	writeJSON(w, http.StatusOK, feishuStatus{})
+}
+
+func (s *server) getGitStatus(w http.ResponseWriter, _ *http.Request) {
+	state, _ := s.loadState()
+	writeJSON(w, http.StatusOK, newLocalSourceStatus(state.GitRoots))
+}
+
+func (s *server) getDocsStatus(w http.ResponseWriter, _ *http.Request) {
+	state, _ := s.loadState()
+	writeJSON(w, http.StatusOK, newLocalSourceStatus(state.DocRoots))
+}
+
+func (s *server) connectGit(w http.ResponseWriter, r *http.Request) {
+	s.connectLocalSource(w, r, "git", "")
+}
+
+func (s *server) connectDocs(w http.ResponseWriter, r *http.Request) {
+	s.connectLocalSource(w, r, "docs", "")
+}
+
+func (s *server) pickGit(w http.ResponseWriter, r *http.Request) {
+	s.connectLocalSource(w, r, "git", "选择一个 Git 仓库")
+}
+
+func (s *server) pickDocs(w http.ResponseWriter, r *http.Request) {
+	s.connectLocalSource(w, r, "docs", "选择工作文档文件夹")
+}
+
+func (s *server) removeGit(w http.ResponseWriter, r *http.Request) {
+	s.removeLocalRoot(w, r, "git")
+}
+
+func (s *server) removeDocs(w http.ResponseWriter, r *http.Request) {
+	s.removeLocalRoot(w, r, "docs")
+}
+
+func (s *server) disconnectGit(w http.ResponseWriter, _ *http.Request) {
+	s.clearLocalRoots(w, "git")
+}
+
+func (s *server) disconnectDocs(w http.ResponseWriter, _ *http.Request) {
+	s.clearLocalRoots(w, "docs")
+}
+
+func (s *server) connectLocalSource(w http.ResponseWriter, r *http.Request, kind, pickerPrompt string) {
+	path := ""
+	if pickerPrompt != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+		defer cancel()
+		output, err := s.processRunner().Run(ctx, "osascript", "-e", fmt.Sprintf(`POSIX path of (choose folder with prompt %q)`, pickerPrompt))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "PICK_CANCELLED", "没有选择文件夹")
+			return
+		}
+		path = strings.TrimSpace(string(output))
+	} else {
+		var request pathRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PATH", "请输入有效的文件夹路径")
+			return
+		}
+		path = request.Path
+	}
+
+	root, err := s.validateLocalRoot(r.Context(), kind, path)
+	if err != nil {
+		message := "请选择一个可读取的工作文档文件夹"
+		if kind == "git" {
+			message = "请选择一个有效的 Git 仓库"
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_ROOT", message)
+		return
+	}
+
+	state, _ := s.loadState()
+	if kind == "git" {
+		state.GitRoots = appendUniqueRoot(state.GitRoots, root)
+	} else {
+		state.DocRoots = appendUniqueRoot(state.DocRoots, root)
+	}
+	if err := s.saveState(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "STATE_WRITE_FAILED", "无法保存本机授权范围")
+		return
+	}
+	if kind == "git" {
+		writeJSON(w, http.StatusOK, newLocalSourceStatus(state.GitRoots))
+	} else {
+		writeJSON(w, http.StatusOK, newLocalSourceStatus(state.DocRoots))
+	}
+}
+
+func (s *server) removeLocalRoot(w http.ResponseWriter, r *http.Request, kind string) {
+	var request pathRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || strings.TrimSpace(request.Path) == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_PATH", "缺少要撤销的文件夹路径")
+		return
+	}
+	target := filepath.Clean(strings.TrimSpace(request.Path))
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		target = resolved
+	}
+	state, _ := s.loadState()
+	if kind == "git" {
+		state.GitRoots = removeRoot(state.GitRoots, target)
+	} else {
+		state.DocRoots = removeRoot(state.DocRoots, target)
+	}
+	if err := s.saveState(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "STATE_WRITE_FAILED", "无法撤销本机授权范围")
+		return
+	}
+	if kind == "git" {
+		writeJSON(w, http.StatusOK, newLocalSourceStatus(state.GitRoots))
+	} else {
+		writeJSON(w, http.StatusOK, newLocalSourceStatus(state.DocRoots))
+	}
+}
+
+func (s *server) clearLocalRoots(w http.ResponseWriter, kind string) {
+	state, _ := s.loadState()
+	if kind == "git" {
+		state.GitRoots = nil
+	} else {
+		state.DocRoots = nil
+	}
+	if err := s.saveState(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "STATE_WRITE_FAILED", "无法断开本机数据源")
+		return
+	}
+	writeJSON(w, http.StatusOK, newLocalSourceStatus(nil))
 }
 
 func (s *server) getFeishuToday(w http.ResponseWriter, r *http.Request) {
@@ -257,6 +432,73 @@ func (s *server) runLark(parent context.Context, args ...string) ([]byte, error)
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	return s.runner.Run(ctx, args...)
+}
+
+func (s *server) processRunner() processRunner {
+	if s.process != nil {
+		return s.process
+	}
+	return localProcessRunner{}
+}
+
+func (s *server) validateLocalRoot(ctx context.Context, kind, rawPath string) (string, error) {
+	path := strings.TrimSpace(rawPath)
+	if path == "" || !filepath.IsAbs(path) {
+		return "", errors.New("path must be absolute")
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(path))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return "", errors.New("path must be a directory")
+	}
+	if kind == "docs" {
+		return resolved, nil
+	}
+	if kind != "git" {
+		return "", errors.New("unsupported local source")
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	output, err := s.processRunner().Run(checkCtx, "git", "-C", resolved, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	repoRoot := strings.TrimSpace(string(output))
+	if repoRoot == "" || !filepath.IsAbs(repoRoot) {
+		return "", errors.New("git returned an invalid repository root")
+	}
+	return filepath.EvalSymlinks(filepath.Clean(repoRoot))
+}
+
+func newLocalSourceStatus(roots []string) localSourceStatus {
+	copyRoots := append([]string{}, roots...)
+	slices.Sort(copyRoots)
+	return localSourceStatus{Connected: len(copyRoots) > 0, Roots: copyRoots}
+}
+
+func appendUniqueRoot(roots []string, root string) []string {
+	cleanRoot := filepath.Clean(root)
+	for _, existing := range roots {
+		if filepath.Clean(existing) == cleanRoot {
+			return roots
+		}
+	}
+	return append(roots, cleanRoot)
+}
+
+func removeRoot(roots []string, target string) []string {
+	cleanTarget := filepath.Clean(target)
+	kept := make([]string, 0, len(roots))
+	for _, root := range roots {
+		if filepath.Clean(root) != cleanTarget {
+			kept = append(kept, root)
+		}
+	}
+	return kept
 }
 
 func (s *server) feishuStatus(ctx context.Context) (feishuStatus, error) {
