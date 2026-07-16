@@ -248,6 +248,14 @@ a:focus-visible {
   background: var(--blue);
   box-shadow: 0 0 0 4px var(--blue-soft);
 }
+.source-connected .source-state,
+.source-read .source-state {
+  border-color: var(--green);
+  background: var(--green);
+  box-shadow: 0 0 0 4px var(--green-soft);
+}
+.source-checking .source-state,
+.source-reading .source-state,
 .source-previewing .source-state { border-color: var(--blue); animation: pulse 1s ease-in-out infinite; }
 .source-error .source-state { border-color: var(--red); background: var(--red); }
 
@@ -720,6 +728,7 @@ a:focus-visible {
 .permission-actions { display: flex; gap: 10px; margin-top: 22px; }
 .permission-actions .primary-button { flex: 1; }
 .permission-actions .quiet-button { min-height: 52px; padding-right: 16px; padding-left: 16px; }
+.permission-actions .danger-button { color: var(--red); }
 
 @keyframes pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(49, 94, 231, 0.22); }

@@ -1,0 +1,94 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+type fakeRunner struct {
+	auth     string
+	calendar string
+	tasks    string
+}
+
+func (f fakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	joined := strings.Join(args, " ")
+	switch {
+	case strings.HasPrefix(joined, "auth status"):
+		return []byte(f.auth), nil
+	case strings.HasPrefix(joined, "calendar +agenda"):
+		return []byte(f.calendar), nil
+	case strings.HasPrefix(joined, "task +get-my-tasks"):
+		return []byte(f.tasks), nil
+	default:
+		return []byte(`{}`), nil
+	}
+}
+
+func TestConnectRequiresValidUserAuth(t *testing.T) {
+	srv := &server{
+		runner:    fakeRunner{auth: `{"identities":{"user":{"status":"missing","tokenStatus":"expired","scope":"calendar:calendar.event:read task:task:read"}}}`},
+		statePath: filepath.Join(t.TempDir(), "state.json"),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/feishu/connect", nil)
+	recorder := httptest.NewRecorder()
+	srv.routes().ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestConnectAndNormalizeToday(t *testing.T) {
+	srv := &server{
+		runner: fakeRunner{
+			auth:     `{"identities":{"user":{"status":"active","userName":"测试用户","tokenStatus":"valid","scope":"calendar:calendar.event:read task:task:read"}}}`,
+			calendar: `{"ok":true,"identity":"user","data":[{"event_id":"evt_1","summary":"产品评审","start_time":{"datetime":"2026-07-16T16:00:00+08:00","timezone":"Asia/Shanghai"},"end_time":{"datetime":"2026-07-16T17:00:00+08:00","timezone":"Asia/Shanghai"},"self_rsvp_status":"accept"}]}`,
+			tasks:    `{"tasks":[{"guid":"task_1","summary":"完善日报","due":{"timestamp":"1784217600000"}}]}`,
+		},
+		statePath: filepath.Join(t.TempDir(), "state.json"),
+	}
+
+	connectReq := httptest.NewRequest(http.MethodPost, "/api/feishu/connect", nil)
+	connectRecorder := httptest.NewRecorder()
+	srv.routes().ServeHTTP(connectRecorder, connectReq)
+	if connectRecorder.Code != http.StatusOK {
+		t.Fatalf("connect failed: %d %s", connectRecorder.Code, connectRecorder.Body.String())
+	}
+
+	todayReq := httptest.NewRequest(http.MethodGet, "/api/feishu/today", nil)
+	todayRecorder := httptest.NewRecorder()
+	srv.routes().ServeHTTP(todayRecorder, todayReq)
+	if todayRecorder.Code != http.StatusOK {
+		t.Fatalf("today failed: %d %s", todayRecorder.Code, todayRecorder.Body.String())
+	}
+	var response todayResponse
+	if err := json.Unmarshal(todayRecorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Calendar) != 1 || response.Calendar[0].Summary != "产品评审" {
+		t.Fatalf("unexpected calendar: %#v", response.Calendar)
+	}
+	if len(response.Tasks) != 1 || response.Tasks[0].Summary != "完善日报" {
+		t.Fatalf("unexpected tasks: %#v", response.Tasks)
+	}
+	if _, err := time.Parse(time.RFC3339, response.Calendar[0].Start); err != nil {
+		t.Fatalf("invalid normalized time: %v", err)
+	}
+}
+
+func TestRejectsNonLocalOrigin(t *testing.T) {
+	srv := &server{runner: fakeRunner{}, statePath: filepath.Join(t.TempDir(), "state.json")}
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("Origin", "https://example.com")
+	recorder := httptest.NewRecorder()
+	srv.routes().ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("expected forbidden, got %d", recorder.Code)
+	}
+}

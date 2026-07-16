@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 type SectionId = "completed" | "output" | "collaboration" | "blocker" | "next";
 type Confidence = "high" | "medium" | "low";
 type AppStage = "idle" | "collecting" | "review" | "confirmed";
-type SourceState = "disconnected" | "previewing" | "previewed" | "error";
+type SourceState = "disconnected" | "checking" | "connected" | "reading" | "read" | "previewing" | "previewed" | "error";
 
 type Evidence = { source: string; text: string };
 type ReportItem = {
@@ -26,6 +26,19 @@ type Source = {
   boundary: string;
   state: SourceState;
 };
+type FeishuStatus = {
+  authenticated: boolean;
+  connected: boolean;
+  userName?: string;
+  missingScopes?: string[];
+};
+type FeishuToday = {
+  date: string;
+  calendar: Array<{ id: string; summary: string; start: string; end: string; rsvp?: string }>;
+  tasks: Array<{ id: string; summary: string; due?: string }>;
+};
+
+const companionBaseUrl = "http://localhost:17618";
 
 const sections: Array<{ id: SectionId; label: string; note: string }> = [
   { id: "completed", label: "今天完成", note: "有明确完成证据的事项" },
@@ -170,6 +183,10 @@ const confidenceLabels: Record<Confidence, string> = {
 };
 const stateLabels: Record<SourceState, string> = {
   disconnected: "未连接",
+  checking: "检查中",
+  connected: "已连接",
+  reading: "读取中",
+  read: "读取完成",
   previewing: "示例读取中",
   previewed: "示例数据",
   error: "连接失败",
@@ -209,6 +226,38 @@ function reportToText(items: ReportItem[]) {
   return lines.join("\n").trim();
 }
 
+function formatFeishuTime(value?: string) {
+  if (!value) return "时间未设置";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "时间未设置";
+  return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+}
+
+function reportFromFeishu(data: FeishuToday) {
+  const realItems: ReportItem[] = data.tasks.map((task) => ({
+    id: `feishu-task-${task.id}`,
+    section: "next",
+    title: `继续处理“${task.summary}”`,
+    detail: task.due ? `飞书任务仍未完成，截止时间为 ${new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(task.due))}。` : "飞书任务仍未完成，暂未设置截止时间。",
+    confidence: "high",
+    evidence: [{ source: "飞书任务", text: `任务“${task.summary}”当前仍未完成` }],
+    included: true,
+  }));
+
+  const calendarCandidates: CandidateItem[] = data.calendar.map((event) => ({
+    id: `feishu-calendar-${event.id}`,
+    section: "collaboration",
+    title: `可能参加了“${event.summary}”`,
+    detail: `${formatFeishuTime(event.start)}–${formatFeishuTime(event.end)} 存在日历预约；尚未接入实际参会记录，因此不推断会议结论。`,
+    confidence: "low",
+    evidence: [{ source: "飞书日历", text: `日历中存在“${event.summary}”预约` }],
+    included: false,
+    reason: "日历预约不等于实际参加",
+  }));
+
+  return { realItems, calendarCandidates };
+}
+
 export default function Home() {
   const [stage, setStage] = useState<AppStage>("idle");
   const [sources, setSources] = useState<Source[]>(baseSources);
@@ -221,6 +270,9 @@ export default function Home() {
   const [editingDetail, setEditingDetail] = useState("");
   const [toast, setToast] = useState("");
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
+  const [feishuStatus, setFeishuStatus] = useState<FeishuStatus | null>(null);
+  const [helperAvailable, setHelperAvailable] = useState(false);
+  const [connectionBusy, setConnectionBusy] = useState(false);
   const storageKey = `today-did:v2:${localDateKey()}`;
   const activeSource = baseSources.find((source) => source.id === activeSourceId) ?? null;
 
@@ -237,7 +289,7 @@ export default function Home() {
         setStage(parsed.stage === "confirmed" ? "confirmed" : "review");
         setItems(parsed.items);
         setCandidates(parsed.candidates);
-        setSources(baseSources.map((source) => ({ ...source, state: "previewed" })));
+        setSources(baseSources);
       } catch {
         window.localStorage.removeItem(storageKey);
       }
@@ -268,12 +320,37 @@ export default function Home() {
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [activeSourceId]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadFeishuStatus() {
+      try {
+        const response = await fetch(`${companionBaseUrl}/api/feishu/status`, { signal: controller.signal });
+        if (!response.ok) throw new Error("status failed");
+        const status = await response.json() as FeishuStatus;
+        setHelperAvailable(true);
+        setFeishuStatus(status);
+        setSources((current) => current.map((source) => source.id === "feishu" ? {
+          ...source,
+          state: status.connected ? "connected" : "disconnected",
+        } : source));
+      } catch (error) {
+        if ((error as Error).name !== "AbortError") {
+          setHelperAvailable(false);
+          setFeishuStatus(null);
+        }
+      }
+    }
+    void loadFeishuStatus();
+    return () => controller.abort();
+  }, []);
+
   const includedCount = useMemo(() => items.filter((item) => item.included).length, [items]);
+  const connectionCount = useMemo(() => sources.filter((source) => source.state === "connected" || source.state === "read").length, [sources]);
 
   async function previewSampleReport() {
     if (stage === "collecting") return;
     setStage("collecting");
-    setSources(baseSources);
+    const previousSources = sources;
     setExpandedEvidence([]);
     setCandidateOpen(false);
 
@@ -284,10 +361,91 @@ export default function Home() {
     }
 
     await delay(480);
+    setSources(previousSources);
     setItems(sampleItems);
     setCandidates(sampleCandidates);
     setStage("review");
     setToast("示例草稿已生成；没有读取你的真实数据");
+  }
+
+  async function refreshFeishuStatus() {
+    setConnectionBusy(true);
+    setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "checking" } : source));
+    try {
+      const response = await fetch(`${companionBaseUrl}/api/feishu/status`);
+      if (!response.ok) throw new Error("无法检查授权状态");
+      const status = await response.json() as FeishuStatus;
+      setHelperAvailable(true);
+      setFeishuStatus(status);
+      setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: status.connected ? "connected" : "disconnected" } : source));
+    } catch {
+      setHelperAvailable(false);
+      setFeishuStatus(null);
+      setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "error" } : source));
+      setToast("本地数据助手未启动");
+    } finally {
+      setConnectionBusy(false);
+    }
+  }
+
+  async function connectFeishu() {
+    setConnectionBusy(true);
+    try {
+      const response = await fetch(`${companionBaseUrl}/api/feishu/connect`, { method: "POST" });
+      const payload = await response.json() as FeishuStatus & { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? "连接飞书失败");
+      setFeishuStatus(payload);
+      setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "connected" } : source));
+      setActiveSourceId(null);
+      setToast(`飞书已连接${payload.userName ? ` · ${payload.userName}` : ""}`);
+    } catch (error) {
+      setToast((error as Error).message);
+      await refreshFeishuStatus();
+    } finally {
+      setConnectionBusy(false);
+    }
+  }
+
+  async function disconnectFeishu() {
+    setConnectionBusy(true);
+    try {
+      const response = await fetch(`${companionBaseUrl}/api/feishu/disconnect`, { method: "POST" });
+      if (!response.ok) throw new Error("断开连接失败");
+      setFeishuStatus((current) => current ? { ...current, connected: false } : null);
+      setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "disconnected" } : source));
+      setActiveSourceId(null);
+      setToast("已断开本工具与飞书的连接；飞书账号登录态未被注销");
+    } catch (error) {
+      setToast((error as Error).message);
+    } finally {
+      setConnectionBusy(false);
+    }
+  }
+
+  async function generateRealReport() {
+    if (!feishuStatus?.connected) {
+      setActiveSourceId("feishu");
+      return;
+    }
+    setStage("collecting");
+    setExpandedEvidence([]);
+    setCandidateOpen(false);
+    setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "reading" } : source));
+    try {
+      const response = await fetch(`${companionBaseUrl}/api/feishu/today`);
+      const payload = await response.json() as FeishuToday & { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? "读取飞书失败");
+      const { realItems, calendarCandidates } = reportFromFeishu(payload);
+      setItems(realItems);
+      setCandidates(calendarCandidates);
+      setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "read" } : source));
+      setStage("review");
+      setToast(`已读取真实飞书数据：${payload.calendar.length} 个日程，${payload.tasks.length} 个待办`);
+    } catch (error) {
+      setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "error" } : source));
+      setStage("idle");
+      setToast((error as Error).message);
+    }
   }
 
   function toggleEvidence(id: string) {
@@ -375,13 +533,13 @@ export default function Home() {
           </p>
         </div>
         <div className="hero-action">
-          <button className="primary-button" type="button" onClick={() => setActiveSourceId("feishu")}>
-            连接数据源
+          <button className="primary-button" type="button" onClick={connectionCount > 0 ? generateRealReport : () => setActiveSourceId("feishu")} disabled={stage === "collecting"}>
+            {stage === "collecting" ? "正在整理今天…" : connectionCount > 0 ? "生成今日总结" : "连接数据源"}
           </button>
           <button className="secondary-button" type="button" onClick={previewSampleReport} disabled={stage === "collecting"}>
             {stage === "collecting" ? "正在生成示例…" : stage === "idle" ? "查看示例总结" : "重新预览示例"}
           </button>
-          <p className="privacy-note">当前 0/3 已连接 · 示例不会读取真实数据</p>
+          <p className="privacy-note">当前 {connectionCount}/3 已连接 · 示例不会读取真实数据</p>
         </div>
       </section>
 
@@ -396,7 +554,7 @@ export default function Home() {
               </span>
             </span>
             <button type="button" onClick={() => setActiveSourceId(source.id)} aria-label={`查看${source.name}授权范围`}>
-              {source.state === "disconnected" ? "查看权限" : "说明"}
+              {source.state === "connected" || source.state === "read" ? "管理" : "查看权限"}
             </button>
           </div>
         ))}
@@ -434,7 +592,7 @@ export default function Home() {
             ))}
             <div className="progress-row progress-summary">
               <span>生成日报</span>
-              <span>{sources.every((source) => source.state === "previewed") ? "整理中" : "等待中"}</span>
+              <span>{sources.some((source) => source.state === "reading" || source.state === "previewing") ? "整理中" : "等待中"}</span>
             </div>
           </div>
         </section>
@@ -593,11 +751,36 @@ export default function Home() {
             </div>
             <div className="connection-status" role="status">
               <span aria-hidden="true" />
-              <div><strong>当前未连接</strong><small>真实授权连接器将在下一开发步骤接通；现在不会读取任何真实数据。</small></div>
+              {activeSource.id === "feishu" ? (
+                <div>
+                  <strong>{!helperAvailable ? "本地数据助手未启动" : feishuStatus?.connected ? `已连接${feishuStatus.userName ? ` · ${feishuStatus.userName}` : ""}` : feishuStatus?.authenticated ? "飞书登录有效，等待你确认连接" : "等待飞书用户授权"}</strong>
+                  <small>{!helperAvailable ? "请先启动本机只读数据助手。" : feishuStatus?.connected ? "仅本工具可读取已说明的日历与任务范围。" : feishuStatus?.authenticated ? "点击“同意并连接”后，才会保存本工具的本地授权选择。" : "完成最小只读授权后，点击“重新检查授权”。"}</small>
+                </div>
+              ) : (
+                <div><strong>当前未连接</strong><small>这一数据源将在下一阶段接入，现在不会读取任何真实数据。</small></div>
+              )}
             </div>
             <div className="permission-actions">
-              <button className="primary-button" type="button" disabled>开始只读授权</button>
-              <button className="quiet-button" type="button" onClick={() => setActiveSourceId(null)}>暂不连接</button>
+              {activeSource.id === "feishu" ? (
+                feishuStatus?.connected ? (
+                  <>
+                    <button className="primary-button" type="button" onClick={() => { setActiveSourceId(null); void generateRealReport(); }}>生成今日总结</button>
+                    <button className="quiet-button danger-button" type="button" onClick={disconnectFeishu} disabled={connectionBusy}>断开本工具</button>
+                  </>
+                ) : (
+                  <>
+                    <button className="primary-button" type="button" onClick={connectFeishu} disabled={connectionBusy || !helperAvailable || !feishuStatus?.authenticated}>
+                      {connectionBusy ? "正在检查…" : feishuStatus?.authenticated ? "同意并连接" : "等待飞书授权"}
+                    </button>
+                    <button className="quiet-button" type="button" onClick={refreshFeishuStatus} disabled={connectionBusy}>重新检查授权</button>
+                  </>
+                )
+              ) : (
+                <>
+                  <button className="primary-button" type="button" disabled>下一阶段接入</button>
+                  <button className="quiet-button" type="button" onClick={() => setActiveSourceId(null)}>暂不连接</button>
+                </>
+              )}
             </div>
           </section>
         </div>
