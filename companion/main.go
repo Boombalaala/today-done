@@ -156,7 +156,7 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	log.Printf("today-did companion listening on http://%s", address)
+	log.Printf("Today, Done. companion listening on http://%s", address)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

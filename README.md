@@ -1,98 +1,129 @@
-# vinext-starter
+# Today, Done.
 
-A clean full-stack starter running on
-[vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
-Drizzle support.
+> 别靠记忆写日报，让证据替你回想。
 
-## Prerequisites
+Today, Done. 是一个本地优先的工作总结工具。它从你明确授权的飞书、Git 仓库和工作文档目录中收集当天活动，整理成一份有证据、可修改、不会自动发送的日报草稿。
 
+> 当前版本：`v0.1.0` macOS 开发者预览版。
+
+## 它会生成什么
+
+日报固定分为五部分：
+
+```text
+今天完成
+关键产出
+会议与协作
+问题与阻塞
+明天继续
+```
+
+每一项都可以展开查看证据和可信度。工具还会自动生成一句“今天主要推进了……”的总览，最终内容由你确认、修改和复制。
+
+## 当前数据源
+
+| 数据源 | 读取范围 |
+| --- | --- |
+| 飞书 | 当天日历、未完成任务、实际参会记录和可读取的会议纪要状态 |
+| Git | 仅扫描你主动添加的仓库，读取当天提交、diff、分支和未提交改动 |
+| 工作文档 | 仅扫描你主动添加的目录，读取当天创建或修改的文档元数据 |
+
+当前不会读取私聊、邮件正文、浏览器历史或屏幕内容。工作文档默认只使用文件名、路径和修改时间，不把完整正文交给 AI。
+
+## 环境要求
+
+- macOS（目录选择器当前使用系统原生能力）
 - Node.js `>=22.13.0`
+- Go `>=1.23`
+- Git
+- 可选：飞书官方 [`@larksuite/cli`](https://github.com/larksuite/cli)
 
-## Quick Start
+## 本地运行
+
+安装依赖：
 
 ```bash
 npm install
+```
+
+同时启动网页和本地数据助手：
+
+```bash
+npm run dev:all
+```
+
+然后打开：
+
+```text
+http://localhost:17616
+```
+
+也可以分别启动：
+
+```bash
+npm run companion
 npm run dev
-npm run build
 ```
 
-This starter does not use `wrangler.jsonc`.
+本地数据助手运行在 `http://localhost:17619`，只接受来自本地 Today, Done. 页面的数据请求。
 
-## Included Shape
+## 连接飞书
 
-- edit site code under `app/`
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
+飞书是可选数据源。先安装官方 CLI：
 
-## Workspace Auth Headers
-
-OpenAI workspace sites can read the current user's email from
-`oai-authenticated-user-email`.
-
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
-}
+```bash
+npx @larksuite/cli@latest install
 ```
 
-## Optional Dispatch-Owned ChatGPT Sign-In
+首次使用时配置应用并完成最小只读授权：
 
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
+```bash
+lark-cli config init
+lark-cli auth login --scope "calendar:calendar.event:read,task:task:read,vc:meeting.search:read,vc:meeting:readonly,vc:note:read"
+```
 
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
+授权成功后回到页面，在“飞书”数据源中确认连接。每位使用者都需要使用自己的飞书账号完成授权。
 
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
+## 连接 Git 和工作文档
 
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
+1. 打开页面顶部的数据源管理。
+2. 选择一个 Git 仓库或工作文档目录。
+3. 确认页面显示“你已经成功链接”。
+4. 点击“生成今日总结”。
 
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
+授权只保存在当前设备的 `work/companion-state.json`。`work/` 已被 Git 忽略，不会随代码提交。
 
-## Useful Commands
+## 隐私边界
 
-- `npm run dev`: start local development
-- `npm run build`: verify the vinext build output
-- `npm test`: build the starter and verify its rendered loading skeleton
-- `npm run db:generate`: generate Drizzle migrations after schema changes
+- 仅访问你主动添加的数据源和目录。
+- 本地授权状态和日报草稿不会提交到仓库。
+- 生成结果只是一份草稿，不会自动发送到飞书或其他平台。
+- 你可以随时移除单个目录，或撤销整个数据源授权。
+- 最近 30 天的草稿保存在当前浏览器设备中。
 
-## Learn More
+## 验证
 
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
+```bash
+npm test
+npm run test:companion
+```
+
+## 项目结构
+
+```text
+app/          网页界面与日报生成逻辑
+companion/    本地只读数据助手
+tests/        网页构建与渲染测试
+work/         本地授权状态，默认不进入 Git
+```
+
+## 当前限制
+
+- 目录选择目前仅支持 macOS。
+- 网页与本地数据助手需要同时运行。
+- 当前只生成草稿，不自动发送日报。
+- 飞书能力依赖使用者本机的官方 `lark-cli` 配置与授权。
+
+## License
+
+[MIT](LICENSE)

@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { headers } from "next/headers";
 import "./globals.css";
 
-const title = "今天干了啥｜可靠的每日工作草稿";
+const title = "Today, Done.｜可靠的每日工作草稿";
 const description = "从飞书、Git 和工作文档中整理一份有证据、可修改的今日工作总结。";
 
 export async function generateMetadata(): Promise<Metadata> {
@@ -23,7 +23,7 @@ export async function generateMetadata(): Promise<Metadata> {
       description,
       type: "website",
       locale: "zh_CN",
-      images: [{ url: `${origin}/og.png`, width: 1731, height: 909, alt: "今天干了啥产品预览" }],
+      images: [{ url: `${origin}/og.png`, width: 1731, height: 909, alt: "Today, Done. 产品预览" }],
     },
     twitter: {
       card: "summary_large_image",

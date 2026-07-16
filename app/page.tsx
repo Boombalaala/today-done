@@ -308,7 +308,7 @@ function buildDayOverview(items: ReportItem[]) {
 }
 
 function reportToText(items: ReportItem[]) {
-  const lines = [`今天干了啥 · ${displayDate()}`, buildDayOverview(items), ""];
+  const lines = [`Today, Done. · ${displayDate()}`, buildDayOverview(items), ""];
   for (const section of sections) {
     const sectionItems = items.filter((item) => item.section === section.id && item.included);
     lines.push(section.label);
@@ -924,7 +924,7 @@ export default function Home() {
       <header className="topbar">
         <div className="brand-lockup">
           <span className="brand-dot" aria-hidden="true" />
-          <span className="brand-name">今天干了啥</span>
+          <span className="brand-name">Today, Done.</span>
         </div>
         <p className="date-label">{displayDate()}</p>
       </header>
@@ -1131,7 +1131,7 @@ export default function Home() {
       )}
 
       <footer className="site-footer">
-        <span>今天干了啥 · 可靠草稿，不替你编故事</span>
+        <span>Today, Done. · 可靠草稿，不替你编故事</span>
         <span>数据保留 30 天</span>
       </footer>
 

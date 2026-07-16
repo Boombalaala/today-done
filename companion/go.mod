@@ -1,3 +1,3 @@
-module today-did/companion
+module github.com/Boombalaala/today-done/companion
 
-go 1.26
+go 1.23

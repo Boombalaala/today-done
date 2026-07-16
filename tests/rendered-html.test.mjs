@@ -31,8 +31,8 @@ test("server-renders the today summary product", async () => {
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
 
   const html = await response.text();
-  assert.match(html, /<title>今天干了啥｜可靠的每日工作草稿<\/title>/i);
-  assert.match(html, /今天干了啥/);
+  assert.match(html, /<title>Today, Done\.｜可靠的每日工作草稿<\/title>/i);
+  assert.match(html, /Today, Done\./);
   assert.match(html, /让证据替你回想/);
   assert.match(html, /连接数据源/);
   assert.match(html, /查看示例总结/);
@@ -79,7 +79,7 @@ test("keeps the product metadata and responsive safeguards", async () => {
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
   assert.match(css, /@media \(max-width: 560px\)/);
   assert.match(layout, /lang="zh-CN"/);
-  assert.match(layout, /const title = "今天干了啥｜可靠的每日工作草稿"/);
+  assert.match(layout, /const title = "Today, Done\.｜可靠的每日工作草稿"/);
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
 
   await assert.rejects(access(new URL("app/_sites-preview", templateRoot)));
