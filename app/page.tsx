@@ -52,26 +52,28 @@ type FeishuToday = {
   }>;
 };
 type ActivityReadError = { root: string; message: string };
+type GitCommitActivity = {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  author: string;
+  committedAt: string;
+  files: number;
+  insertions: number;
+  deletions: number;
+};
+type GitRepositoryActivity = {
+  root: string;
+  name: string;
+  branch: string;
+  commits: GitCommitActivity[];
+  changedFiles: string[];
+  worktreeInsertions: number;
+  worktreeDeletions: number;
+};
 type GitToday = {
   date: string;
-  repositories: Array<{
-    root: string;
-    name: string;
-    branch: string;
-    commits: Array<{
-      hash: string;
-      shortHash: string;
-      subject: string;
-      author: string;
-      committedAt: string;
-      files: number;
-      insertions: number;
-      deletions: number;
-    }>;
-    changedFiles: string[];
-    worktreeInsertions: number;
-    worktreeDeletions: number;
-  }>;
+  repositories: GitRepositoryActivity[];
   errors: ActivityReadError[];
 };
 type DocsToday = {
@@ -372,20 +374,89 @@ function gitStats(files: number, insertions: number, deletions: number) {
   return `${fileText}，+${insertions} / -${deletions}`;
 }
 
+const commitMergeWindow = 4 * 60 * 60 * 1000;
+const commitStopWords = new Set([
+  "add", "build", "change", "create", "evidence", "feature", "fix", "flow", "implement", "local",
+  "read", "real", "source", "support", "the", "today", "tool", "update", "with",
+]);
+
+type GitCommitGroup = {
+  commits: GitCommitActivity[];
+  tokens: Set<string>;
+  latestAt: number;
+};
+
+function commitTokens(subject: string) {
+  const normalized = subject.toLocaleLowerCase("zh-CN")
+    .replace(/\b(authori[sz]ation|permissions?|auth)\b/g, " access ")
+    .replace(/\b(documents?|docs?)\b/g, " docs ")
+    .replace(/\b(lark|feishu)\b/g, " feishu ");
+  return new Set(normalized
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((token) => token.length > 1 && !commitStopWords.has(token)));
+}
+
+function groupRelatedCommits(commits: GitCommitActivity[]) {
+  const groups: GitCommitGroup[] = [];
+  const ordered = [...commits].sort((left, right) => Date.parse(left.committedAt) - Date.parse(right.committedAt));
+  for (const commit of ordered) {
+    const tokens = commitTokens(commit.subject);
+    const committedAt = Date.parse(commit.committedAt);
+    let selected: GitCommitGroup | null = null;
+    let bestScore = 0;
+    for (const group of groups) {
+      if (!Number.isFinite(committedAt) || committedAt - group.latestAt > commitMergeWindow) continue;
+      const sharedTokens = [...tokens].filter((token) => group.tokens.has(token)).length;
+      if (sharedTokens > bestScore) {
+        selected = group;
+        bestScore = sharedTokens;
+      }
+    }
+    if (!selected || bestScore === 0) {
+      groups.push({ commits: [commit], tokens, latestAt: committedAt });
+      continue;
+    }
+    selected.commits.push(commit);
+    tokens.forEach((token) => selected.tokens.add(token));
+    selected.latestAt = Math.max(selected.latestAt, committedAt);
+  }
+  return groups.sort((left, right) => right.latestAt - left.latestAt);
+}
+
+function commitTheme(group: GitCommitGroup, repositoryName: string) {
+  if (group.tokens.has("feishu")) return "飞书能力";
+  if (group.tokens.has("git") && group.tokens.has("docs")) return "Git 与工作文档";
+  if (group.tokens.has("access")) return "数据源授权";
+  if (group.tokens.has("summary") || group.tokens.has("prototype")) return "日报原型";
+  return `${repositoryName} 相关功能`;
+}
+
 function reportFromGit(data: GitToday) {
   const realItems: ReportItem[] = [];
+  let commitCount = 0;
+  let groupCount = 0;
   for (const repository of data.repositories) {
-    for (const commit of repository.commits) {
+    const groups = groupRelatedCommits(repository.commits);
+    commitCount += repository.commits.length;
+    groupCount += groups.length;
+    for (const group of groups) {
+      const files = group.commits.reduce((total, commit) => total + commit.files, 0);
+      const insertions = group.commits.reduce((total, commit) => total + commit.insertions, 0);
+      const deletions = group.commits.reduce((total, commit) => total + commit.deletions, 0);
+      const latestCommit = group.commits[group.commits.length - 1];
+      const subjects = group.commits.map((commit) => commit.subject).join("；");
+      const evidence: Evidence[] = group.commits.map((commit) => ({
+        source: `Git commit ${commit.shortHash}`,
+        text: `${formatFeishuTime(commit.committedAt)} · ${commit.subject} · ${commit.author}`,
+      }));
+      evidence.push({ source: "累计 Git diff", text: gitStats(files, insertions, deletions) });
       realItems.push({
-        id: `git-commit-${commit.hash}`,
+        id: `git-group-${latestCommit.hash}`,
         section: "output",
-        title: `提交“${commit.subject}”`,
-        detail: `${repository.name} · ${repository.branch} 分支 · ${gitStats(commit.files, commit.insertions, commit.deletions)}`,
+        title: group.commits.length === 1 ? `提交“${latestCommit.subject}”` : `完成“${commitTheme(group, repository.name)}”相关开发（${group.commits.length} 次提交）`,
+        detail: `${repository.name} · ${repository.branch} 分支 · ${gitStats(files, insertions, deletions)}${group.commits.length > 1 ? `。包含：${subjects}` : ""}`,
         confidence: "high",
-        evidence: [
-          { source: "Git commit", text: `${commit.shortHash} · ${commit.author} · ${formatFeishuTime(commit.committedAt)}` },
-          { source: "Git diff", text: gitStats(commit.files, commit.insertions, commit.deletions) },
-        ],
+        evidence,
         included: true,
       });
     }
@@ -406,7 +477,7 @@ function reportFromGit(data: GitToday) {
       });
     }
   }
-  return realItems;
+  return { realItems, commitCount, groupCount };
 }
 
 function candidatesFromDocs(data: DocsToday) {
@@ -707,6 +778,8 @@ export default function Home() {
       const realCandidates: CandidateItem[] = [];
       const failedSources: string[] = [];
       let successfulSources = 0;
+      let gitCommitCount = 0;
+      let gitGroupCount = 0;
 
       if (feishuResult?.data) {
         const { realItems: feishuItems, calendarCandidates } = reportFromFeishu(feishuResult.data);
@@ -715,7 +788,10 @@ export default function Home() {
         successfulSources++;
       } else if (feishuResult?.error) failedSources.push("飞书");
       if (gitResult?.data) {
-        realItems.push(...reportFromGit(gitResult.data));
+        const gitReport = reportFromGit(gitResult.data);
+        realItems.push(...gitReport.realItems);
+        gitCommitCount = gitReport.commitCount;
+        gitGroupCount = gitReport.groupCount;
         successfulSources++;
         if (gitResult.data.errors.length > 0) failedSources.push("部分 Git 仓库");
       } else if (gitResult?.error) failedSources.push("Git");
@@ -734,9 +810,8 @@ export default function Home() {
         return { ...source, state: failed ? "error" : "read" };
       }));
       setStage("review");
-      const commitCount = gitResult?.data?.repositories.reduce((total, repository) => total + repository.commits.length, 0) ?? 0;
       const documentCount = docsResult?.data?.documents.length ?? 0;
-      setToast(`已读取 ${successfulSources} 个数据源：${commitCount} 个提交，${documentCount} 个文档活动${failedSources.length ? `；${failedSources.join("、")}读取不完整` : ""}`);
+      setToast(`已读取 ${successfulSources} 个数据源：${gitCommitCount} 个提交合并为 ${gitGroupCount} 项 Git 产出，${documentCount} 个文档活动${failedSources.length ? `；${failedSources.join("、")}读取不完整` : ""}`);
     } catch (error) {
       setSources((current) => current.map((source) => connected[source.id as keyof typeof connected] ? { ...source, state: "error" } : source));
       setStage("idle");
