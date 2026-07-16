@@ -36,6 +36,15 @@ type FeishuToday = {
   date: string;
   calendar: Array<{ id: string; summary: string; start: string; end: string; rsvp?: string }>;
   tasks: Array<{ id: string; summary: string; due?: string }>;
+  meetings: Array<{
+    id: string;
+    topic: string;
+    start: string;
+    end: string;
+    durationSeconds: number;
+    noteExists: boolean;
+    noteReadable: boolean;
+  }>;
 };
 
 const companionBaseUrl = "http://localhost:17618";
@@ -233,8 +242,27 @@ function formatFeishuTime(value?: string) {
   return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
 }
 
+function formatMeetingDuration(seconds: number) {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  return remainder === 0 ? `${hours} 小时` : `${hours} 小时 ${remainder} 分钟`;
+}
+
+function sameMeetingWindow(event: FeishuToday["calendar"][number], meeting: FeishuToday["meetings"][number]) {
+  const normalizeTitle = (value: string) => value.trim().replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
+  if (normalizeTitle(event.summary) !== normalizeTitle(meeting.topic)) return false;
+  const eventStart = new Date(event.start).getTime();
+  const eventEnd = new Date(event.end).getTime();
+  const meetingStart = new Date(meeting.start).getTime();
+  const meetingEnd = new Date(meeting.end).getTime();
+  if ([eventStart, eventEnd, meetingStart, meetingEnd].some(Number.isNaN)) return false;
+  return Math.max(eventStart, meetingStart) <= Math.min(eventEnd, meetingEnd);
+}
+
 function reportFromFeishu(data: FeishuToday) {
-  const realItems: ReportItem[] = data.tasks.map((task) => ({
+  const taskItems: ReportItem[] = data.tasks.map((task) => ({
     id: `feishu-task-${task.id}`,
     section: "next",
     title: `继续处理“${task.summary}”`,
@@ -244,7 +272,32 @@ function reportFromFeishu(data: FeishuToday) {
     included: true,
   }));
 
-  const calendarCandidates: CandidateItem[] = data.calendar.map((event) => ({
+  const meetings = data.meetings ?? [];
+  const meetingItems: ReportItem[] = meetings.map((meeting) => {
+    const duration = formatMeetingDuration(meeting.durationSeconds);
+    const noteDetail = meeting.noteReadable
+      ? "发现可读取的会议纪要；当前仅用它证明会议产物存在，不直接搬运 AI 总结。"
+      : meeting.noteExists
+        ? "会议存在纪要，但当前账号无法读取纪要内容。"
+        : "未发现可用会议纪要，因此不推断讨论结论。";
+    const evidence: Evidence[] = [
+      { source: "飞书会议", text: `${formatFeishuTime(meeting.start)}–${formatFeishuTime(meeting.end)} 存在本人实际参会记录，累计 ${duration}` },
+    ];
+    if (meeting.noteReadable) evidence.push({ source: "会议纪要", text: `会议“${meeting.topic}”存在当前账号可读取的纪要产物` });
+    return {
+      id: `feishu-meeting-${meeting.id}`,
+      section: "collaboration",
+      title: `参加“${meeting.topic}”，持续 ${duration}`,
+      detail: noteDetail,
+      confidence: "high",
+      evidence,
+      included: true,
+    };
+  });
+
+  const calendarCandidates: CandidateItem[] = data.calendar
+    .filter((event) => !meetings.some((meeting) => sameMeetingWindow(event, meeting)))
+    .map((event) => ({
     id: `feishu-calendar-${event.id}`,
     section: "collaboration",
     title: `可能参加了“${event.summary}”`,
@@ -255,7 +308,7 @@ function reportFromFeishu(data: FeishuToday) {
     reason: "日历预约不等于实际参加",
   }));
 
-  return { realItems, calendarCandidates };
+  return { realItems: [...meetingItems, ...taskItems], calendarCandidates };
 }
 
 export default function Home() {
@@ -440,7 +493,7 @@ export default function Home() {
       setCandidates(calendarCandidates);
       setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "read" } : source));
       setStage("review");
-      setToast(`已读取真实飞书数据：${payload.calendar.length} 个日程，${payload.tasks.length} 个待办`);
+      setToast(`已读取真实飞书数据：${payload.meetings.length} 场实际参会，${payload.calendar.length} 个日程，${payload.tasks.length} 个待办`);
     } catch (error) {
       setSources((current) => current.map((source) => source.id === "feishu" ? { ...source, state: "error" } : source));
       setStage("idle");

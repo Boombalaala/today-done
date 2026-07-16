@@ -12,9 +12,12 @@ import (
 )
 
 type fakeRunner struct {
-	auth     string
-	calendar string
-	tasks    string
+	auth          string
+	calendar      string
+	tasks         string
+	meetingSearch string
+	meetingDetail string
+	noteDetail    string
 }
 
 func (f fakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
@@ -26,6 +29,12 @@ func (f fakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
 		return []byte(f.calendar), nil
 	case strings.HasPrefix(joined, "task +get-my-tasks"):
 		return []byte(f.tasks), nil
+	case strings.HasPrefix(joined, "vc +search"):
+		return []byte(f.meetingSearch), nil
+	case strings.HasPrefix(joined, "vc meeting get"):
+		return []byte(f.meetingDetail), nil
+	case strings.HasPrefix(joined, "note +detail"):
+		return []byte(f.noteDetail), nil
 	default:
 		return []byte(`{}`), nil
 	}
@@ -47,9 +56,12 @@ func TestConnectRequiresValidUserAuth(t *testing.T) {
 func TestConnectAndNormalizeToday(t *testing.T) {
 	srv := &server{
 		runner: fakeRunner{
-			auth:     `{"identities":{"user":{"status":"active","userName":"测试用户","tokenStatus":"valid","scope":"calendar:calendar.event:read task:task:read"}}}`,
-			calendar: `{"ok":true,"identity":"user","data":[{"event_id":"evt_1","summary":"产品评审","start_time":{"datetime":"2026-07-16T16:00:00+08:00","timezone":"Asia/Shanghai"},"end_time":{"datetime":"2026-07-16T17:00:00+08:00","timezone":"Asia/Shanghai"},"self_rsvp_status":"accept"}]}`,
-			tasks:    `{"tasks":[{"guid":"task_1","summary":"完善日报","due":{"timestamp":"1784217600000"}}]}`,
+			auth:          `{"identities":{"user":{"status":"active","userName":"测试用户","openId":"ou_test","tokenStatus":"valid","scope":"calendar:calendar.event:read task:task:read vc:meeting.search:read vc:meeting:readonly vc:note:read"}}}`,
+			calendar:      `{"ok":true,"identity":"user","data":[{"event_id":"evt_1","summary":"产品评审","start_time":{"datetime":"2026-07-16T16:00:00+08:00","timezone":"Asia/Shanghai"},"end_time":{"datetime":"2026-07-16T17:00:00+08:00","timezone":"Asia/Shanghai"},"self_rsvp_status":"accept"}]}`,
+			tasks:         `{"tasks":[{"guid":"task_1","summary":"完善日报","due":{"timestamp":"1784217600000"}}]}`,
+			meetingSearch: `{"ok":true,"data":{"items":[{"id":"meeting_1","display_info":"产品评审"}],"has_more":false,"page_token":""}}`,
+			meetingDetail: `{"ok":true,"data":{"meeting":{"id":"meeting_1","topic":"产品评审","start_time":"1784190600","end_time":"1784194200","note_id":"note_1","participants":[{"id":"ou_test","in_meeting_duration":"1800"}]}}}`,
+			noteDetail:    `{"ok":true,"data":{"note":{"note_id":"note_1","note_display_type":"normal","note_doc_token":"doc_1","verbatim_doc_token":"verbatim_1"}}}`,
 		},
 		statePath: filepath.Join(t.TempDir(), "state.json"),
 	}
@@ -76,6 +88,9 @@ func TestConnectAndNormalizeToday(t *testing.T) {
 	}
 	if len(response.Tasks) != 1 || response.Tasks[0].Summary != "完善日报" {
 		t.Fatalf("unexpected tasks: %#v", response.Tasks)
+	}
+	if len(response.Meetings) != 1 || response.Meetings[0].Topic != "产品评审" || response.Meetings[0].Duration != 1800 || !response.Meetings[0].NoteReadable {
+		t.Fatalf("unexpected meetings: %#v", response.Meetings)
 	}
 	if _, err := time.Parse(time.RFC3339, response.Calendar[0].Start); err != nil {
 		t.Fatalf("invalid normalized time: %v", err)
