@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { access, readFile } from "node:fs/promises";
+import test from "node:test";
+
+const templateRoot = new URL("../", import.meta.url);
+
+async function render() {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+
+  return worker.fetch(
+    new Request("http://localhost/", {
+      headers: { accept: "text/html" },
+    }),
+    {
+      ASSETS: {
+        fetch: async () => new Response("Not found", { status: 404 }),
+      },
+    },
+    {
+      waitUntil() {},
+      passThroughOnException() {},
+    },
+  );
+}
+
+test("server-renders the today summary product", async () => {
+  const response = await render();
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
+
+  const html = await response.text();
+  assert.match(html, /<title>今天干了啥｜可靠的每日工作草稿<\/title>/i);
+  assert.match(html, /今天干了啥/);
+  assert.match(html, /让证据替你回想/);
+  assert.match(html, /生成今日总结/);
+  assert.match(html, /飞书日历/);
+  assert.doesNotMatch(html, /codex-preview|react-loading-skeleton/);
+});
+
+test("keeps the product metadata and responsive safeguards", async () => {
+  const [css, page, layout, packageJson] = await Promise.all([
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(page, /window\.localStorage/);
+  assert.match(page, /navigator\.clipboard/);
+  assert.match(page, /待确认的活动/);
+  assert.match(page, /查看 .* 条证据/);
+  assert.match(css, /prefers-reduced-motion:\s*reduce/);
+  assert.match(css, /@media \(max-width: 560px\)/);
+  assert.match(layout, /lang="zh-CN"/);
+  assert.match(layout, /const title = "今天干了啥｜可靠的每日工作草稿"/);
+  assert.doesNotMatch(packageJson, /react-loading-skeleton/);
+
+  await assert.rejects(access(new URL("app/_sites-preview", templateRoot)));
+});
