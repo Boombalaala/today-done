@@ -36,6 +36,7 @@ test("server-renders the today summary product", async () => {
   assert.match(html, /让证据替你回想/);
   assert.match(html, /连接数据源/);
   assert.match(html, /查看示例总结/);
+  assert.match(html, /历史日报/);
   assert.match(html, /当前 (?:<!-- -->)?0(?:<!-- -->)?\/3 已连接/);
   assert.match(html, /飞书/);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton/);
@@ -51,6 +52,12 @@ test("keeps the product metadata and responsive safeguards", async () => {
 
   assert.match(page, /window\.localStorage/);
   assert.match(page, /today-did:v2/);
+  assert.match(page, /draftRetentionDays = 30/);
+  assert.match(page, /cleanupDraftHistory/);
+  assert.match(page, /listDraftHistory/);
+  assert.match(page, /最近30天/);
+  assert.match(page, /查看其他日期/);
+  assert.match(page, /历史日报不会重新读取数据源/);
   assert.match(page, /aria-modal="true"/);
   assert.match(page, /\/api\/feishu\/today/);
   assert.match(page, /\/api\/git\/status/);

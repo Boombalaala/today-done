@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type SectionId = "completed" | "output" | "collaboration" | "blocker" | "next";
 type Confidence = "high" | "medium" | "low";
@@ -106,8 +106,22 @@ type DocsToday = {
   errors: ActivityReadError[];
 };
 type ReadResult<T> = { data: T; error?: never } | { data?: never; error: Error };
+type StoredDraft = {
+  stage: AppStage;
+  items: ReportItem[];
+  candidates: CandidateItem[];
+  savedAt?: string;
+};
+type DraftHistoryEntry = {
+  dateKey: string;
+  stage: AppStage;
+  itemCount: number;
+  savedAt?: string;
+};
 
 const companionBaseUrl = "http://localhost:17619";
+const draftStoragePrefix = "today-did:v2:";
+const draftRetentionDays = 30;
 
 async function readCompanion<T>(path: string): Promise<T> {
   const response = await fetch(`${companionBaseUrl}${path}`);
@@ -292,6 +306,68 @@ function displayDate(date = new Date()) {
   }).format(date);
 }
 
+function dateFromKey(dateKey: string) {
+  return new Date(`${dateKey}T12:00:00`);
+}
+
+function displayDateKey(dateKey: string) {
+  return displayDate(dateFromKey(dateKey));
+}
+
+function displayHistoryDate(dateKey: string) {
+  return new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    weekday: "short",
+  }).format(dateFromKey(dateKey));
+}
+
+function parseStoredDraft(raw: string): StoredDraft | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredDraft>;
+    if (!Array.isArray(parsed.items) || !Array.isArray(parsed.candidates)) return null;
+    if (parsed.stage !== "review" && parsed.stage !== "confirmed") return null;
+    return parsed as StoredDraft;
+  } catch {
+    return null;
+  }
+}
+
+function cleanupDraftHistory(storage: Storage, now = new Date()) {
+  const cutoff = new Date(now);
+  cutoff.setHours(0, 0, 0, 0);
+  cutoff.setDate(cutoff.getDate() - (draftRetentionDays - 1));
+  const removals: string[] = [];
+  for (let index = 0; index < storage.length; index++) {
+    const key = storage.key(index);
+    if (!key?.startsWith(draftStoragePrefix)) continue;
+    const dateKey = key.slice(draftStoragePrefix.length);
+    const date = dateFromKey(dateKey);
+    if (Number.isNaN(date.getTime()) || date < cutoff) removals.push(key);
+  }
+  removals.forEach((key) => storage.removeItem(key));
+}
+
+function listDraftHistory(storage: Storage): DraftHistoryEntry[] {
+  const entries: DraftHistoryEntry[] = [];
+  for (let index = 0; index < storage.length; index++) {
+    const key = storage.key(index);
+    if (!key?.startsWith(draftStoragePrefix)) continue;
+    const dateKey = key.slice(draftStoragePrefix.length);
+    if (Number.isNaN(dateFromKey(dateKey).getTime())) continue;
+    const draft = parseStoredDraft(storage.getItem(key) ?? "");
+    if (!draft) continue;
+    entries.push({
+      dateKey,
+      stage: draft.stage,
+      itemCount: draft.items.filter((item) => item.included).length,
+      savedAt: draft.savedAt,
+    });
+  }
+  return entries.sort((left, right) => right.dateKey.localeCompare(left.dateKey));
+}
+
 function overviewTopic(title: string) {
   return title
     .replace(/^(完成|提交)/, "")
@@ -325,8 +401,8 @@ function buildDayOverview(items: ReportItem[]) {
   return "今天暂时没有足够证据生成一句话总览。";
 }
 
-function reportToText(items: ReportItem[]) {
-  const lines = [`Today, Done. · ${displayDate()}`, buildDayOverview(items), ""];
+function reportToText(items: ReportItem[], dateKey: string) {
+  const lines = [`Today, Done. · ${displayDateKey(dateKey)}`, buildDayOverview(items), ""];
   for (const section of sections) {
     const sectionItems = items.filter((item) => item.section === section.id && item.included);
     lines.push(section.label);
@@ -545,6 +621,7 @@ function candidatesFromDocs(data: DocsToday) {
 }
 
 export default function Home() {
+  const todayDateKey = localDateKey();
   const [stage, setStage] = useState<AppStage>("idle");
   const [sources, setSources] = useState<Source[]>(baseSources);
   const [items, setItems] = useState<ReportItem[]>([]);
@@ -565,37 +642,56 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(true);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-  const storageKey = `today-did:v2:${localDateKey()}`;
+  const [selectedDateKey, setSelectedDateKey] = useState(todayDateKey);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyEntries, setHistoryEntries] = useState<DraftHistoryEntry[]>([]);
+  const skipDraftPersist = useRef<string | null>(null);
+  const storageKey = `${draftStoragePrefix}${selectedDateKey}`;
+  const viewingToday = selectedDateKey === todayDateKey;
   const activeSource = baseSources.find((source) => source.id === activeSourceId) ?? null;
   const activeLocalSourceId = activeSourceId === "git" || activeSourceId === "docs" ? activeSourceId : null;
   const activeLocalStatus = activeLocalSourceId === "git" ? gitStatus : activeLocalSourceId === "docs" ? docsStatus : null;
 
   useEffect(() => {
+    skipDraftPersist.current = storageKey;
     const timeout = window.setTimeout(() => {
+      cleanupDraftHistory(window.localStorage);
       const saved = window.localStorage.getItem(storageKey);
-      if (!saved) return;
-      try {
-        const parsed = JSON.parse(saved) as {
-          stage: AppStage;
-          items: ReportItem[];
-          candidates: CandidateItem[];
-        };
+      const parsed = saved ? parseStoredDraft(saved) : null;
+      setExpandedEvidence([]);
+      setCandidateOpen(false);
+      setEditingId(null);
+      if (parsed) {
         setStage(parsed.stage === "confirmed" ? "confirmed" : "review");
         setItems(parsed.items);
         setCandidates(parsed.candidates);
-      } catch {
+      } else {
+        setStage("idle");
+        setItems([]);
+        setCandidates([]);
+      }
+      if (saved && !parsed) {
         window.localStorage.removeItem(storageKey);
       }
+      setHistoryEntries(listDraftHistory(window.localStorage));
     }, 0);
     return () => window.clearTimeout(timeout);
   }, [storageKey]);
 
   useEffect(() => {
+    if (skipDraftPersist.current === storageKey) {
+      skipDraftPersist.current = null;
+      return;
+    }
     if (stage !== "review" && stage !== "confirmed") return;
     window.localStorage.setItem(
       storageKey,
       JSON.stringify({ stage, items, candidates, savedAt: new Date().toISOString() }),
     );
+    const timeout = window.setTimeout(() => {
+      setHistoryEntries(listDraftHistory(window.localStorage));
+    }, 0);
+    return () => window.clearTimeout(timeout);
   }, [stage, items, candidates, storageKey]);
 
   useEffect(() => {
@@ -612,6 +708,15 @@ export default function Home() {
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [activeSourceId]);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setHistoryOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [historyOpen]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -697,6 +802,28 @@ export default function Home() {
     } catch {
       setToast(`请手动执行：${command}`);
     }
+  }
+
+  function selectDraft(dateKey: string) {
+    setSelectedDateKey(dateKey);
+    setHistoryOpen(false);
+    setToast(dateKey === todayDateKey ? "已返回今天" : `已打开 ${displayHistoryDate(dateKey)} 的日报`);
+  }
+
+  function deleteDraft(dateKey: string) {
+    window.localStorage.removeItem(`${draftStoragePrefix}${dateKey}`);
+    setHistoryEntries(listDraftHistory(window.localStorage));
+    if (dateKey === selectedDateKey) {
+      if (dateKey === todayDateKey) {
+        skipDraftPersist.current = storageKey;
+        setStage("idle");
+        setItems([]);
+        setCandidates([]);
+      } else {
+        setSelectedDateKey(todayDateKey);
+      }
+    }
+    setToast(`已删除 ${displayHistoryDate(dateKey)} 的本地草稿`);
   }
 
   async function previewSampleReport() {
@@ -969,7 +1096,7 @@ export default function Home() {
   }
 
   async function confirmReport() {
-    const text = reportToText(items);
+    const text = reportToText(items, selectedDateKey);
     try {
       await navigator.clipboard.writeText(text);
       setToast("今日总结已保存并复制到剪贴板");
@@ -988,7 +1115,38 @@ export default function Home() {
           <span className="brand-dot" aria-hidden="true" />
           <span className="brand-name">Today, Done.</span>
         </div>
-        <p className="date-label">{displayDate()}</p>
+        <div className="history-control">
+          <button className="date-label date-button" type="button" onClick={() => setHistoryOpen((current) => !current)} aria-expanded={historyOpen} aria-controls="draft-history-panel">
+            <span>{displayDateKey(selectedDateKey)}</span>
+            <small>{viewingToday ? "历史日报" : "正在查看历史"}</small>
+          </button>
+          {historyOpen ? (
+            <section className="history-panel" id="draft-history-panel" aria-label="最近30天日报">
+              <div className="history-heading">
+                <div>
+                  <strong>最近30天</strong>
+                  <span>草稿只保存在当前设备</span>
+                </div>
+                {!viewingToday ? <button type="button" onClick={() => selectDraft(todayDateKey)}>返回今天</button> : null}
+              </div>
+              {historyEntries.length > 0 ? (
+                <ul className="history-list">
+                  {historyEntries.map((entry) => (
+                    <li className={entry.dateKey === selectedDateKey ? "history-selected" : ""} key={entry.dateKey}>
+                      <button className="history-open" type="button" onClick={() => selectDraft(entry.dateKey)}>
+                        <strong>{displayHistoryDate(entry.dateKey)}</strong>
+                        <span>{entry.itemCount} 项工作 · {entry.stage === "confirmed" ? "已确认" : "草稿"}</span>
+                      </button>
+                      <button className="history-delete" type="button" onClick={() => deleteDraft(entry.dateKey)} aria-label={`删除 ${displayHistoryDate(entry.dateKey)} 的日报`}>删除</button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="history-empty">还没有历史日报。生成并确认今天的总结后会出现在这里。</p>
+              )}
+            </section>
+          ) : null}
+        </div>
       </header>
 
       <section className="hero" aria-labelledby="hero-title">
@@ -1000,13 +1158,13 @@ export default function Home() {
           </p>
         </div>
         <div className="hero-action">
-          <button className="primary-button" type="button" onClick={canGenerateReport ? generateRealReport : () => setActiveSourceId("feishu")} disabled={stage === "collecting"}>
-            {stage === "collecting" ? "正在整理今天…" : canGenerateReport ? "生成今日总结" : connectionCount > 0 ? "继续连接数据源" : "连接数据源"}
+          <button className="primary-button" type="button" onClick={!viewingToday ? () => selectDraft(todayDateKey) : canGenerateReport ? generateRealReport : () => setActiveSourceId("feishu")} disabled={stage === "collecting"}>
+            {!viewingToday ? "返回今天" : stage === "collecting" ? "正在整理今天…" : canGenerateReport ? "生成今日总结" : connectionCount > 0 ? "继续连接数据源" : "连接数据源"}
           </button>
-          <button className="secondary-button" type="button" onClick={previewSampleReport} disabled={stage === "collecting"}>
-            {stage === "collecting" ? "正在生成示例…" : stage === "idle" ? "查看示例总结" : "重新预览示例"}
+          <button className="secondary-button" type="button" onClick={!viewingToday ? () => setHistoryOpen(true) : previewSampleReport} disabled={stage === "collecting"}>
+            {!viewingToday ? "查看其他日期" : stage === "collecting" ? "正在生成示例…" : stage === "idle" ? "查看示例总结" : "重新预览示例"}
           </button>
-          <p className="privacy-note">当前 {connectionCount}/3 已连接 · 示例不会读取真实数据</p>
+          <p className="privacy-note">{viewingToday ? `当前 ${connectionCount}/3 已连接 · 示例不会读取真实数据` : "历史日报不会重新读取数据源"}</p>
         </div>
       </section>
 

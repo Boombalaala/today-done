@@ -116,6 +116,85 @@ a:focus-visible {
 }
 .brand-name { font-size: 17px; }
 .date-label { margin: 0; color: var(--ink-soft); font-size: 14px; font-weight: 600; }
+.history-control { position: relative; z-index: 20; }
+.date-button {
+  display: flex;
+  align-items: flex-end;
+  flex-direction: column;
+  gap: 1px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  padding: 6px 8px;
+  text-align: right;
+}
+.date-button:hover { background: rgba(240, 238, 231, 0.75); }
+.date-button small { color: var(--blue); font-size: 10px; font-weight: 720; letter-spacing: 0.04em; }
+.history-panel {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: min(390px, calc(100vw - 24px));
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgba(255, 254, 249, 0.98);
+  box-shadow: var(--shadow);
+  animation: reveal 160ms ease-out;
+}
+.history-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--line);
+  padding: 16px;
+}
+.history-heading > div { display: flex; flex-direction: column; }
+.history-heading strong { font-size: 14px; }
+.history-heading span { color: var(--ink-faint); font-size: 11px; }
+.history-heading > button {
+  border: 0;
+  border-radius: 8px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  padding: 7px 10px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.history-list { max-height: 360px; overflow-y: auto; margin: 0; padding: 8px; list-style: none; }
+.history-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  border-radius: 11px;
+}
+.history-list li:hover { background: var(--surface-soft); }
+.history-list .history-selected { background: var(--blue-soft); }
+.history-open {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  flex-direction: column;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  padding: 10px;
+  text-align: left;
+}
+.history-open strong { font-size: 13px; }
+.history-open span { color: var(--ink-faint); font-size: 11px; }
+.history-delete {
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--red);
+  padding: 7px 9px;
+  font-size: 11px;
+}
+.history-delete:hover { background: #fbecea; }
+.history-empty { margin: 0; color: var(--ink-faint); padding: 24px 18px; font-size: 12px; line-height: 1.65; }
 
 .hero {
   display: grid;
@@ -936,7 +1015,8 @@ a:focus-visible {
 @media (max-width: 560px) {
   .app-shell { width: min(100% - 16px, 520px); }
   .topbar { padding: 0 4px; }
-  .date-label { max-width: 42%; text-align: right; }
+  .date-label { max-width: 100%; text-align: right; }
+  .history-panel { width: min(360px, calc(100vw - 16px)); }
   .hero { padding: 0 6px; }
   .hero h1 { font-size: clamp(40px, 14vw, 54px); letter-spacing: -0.065em; }
   .hero-description { font-size: 16px; }
