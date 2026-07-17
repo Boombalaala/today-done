@@ -74,6 +74,7 @@ type server struct {
 	runner    commandRunner
 	process   processRunner
 	picker    folderPicker
+	address   string
 	statePath string
 	mu        sync.Mutex
 }
@@ -155,6 +156,7 @@ func main() {
 		runner:    larkRunner{},
 		process:   process,
 		picker:    newNativeFolderPicker(process),
+		address:   address,
 		statePath: statePath,
 	}
 	httpServer := &http.Server{
@@ -172,6 +174,7 @@ func main() {
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)
+	mux.HandleFunc("GET /api/system/diagnostics", s.getDiagnostics)
 	mux.HandleFunc("GET /api/feishu/status", s.getFeishuStatus)
 	mux.HandleFunc("POST /api/feishu/connect", s.connectFeishu)
 	mux.HandleFunc("POST /api/feishu/disconnect", s.disconnectFeishu)

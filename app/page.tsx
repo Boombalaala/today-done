@@ -37,6 +37,24 @@ type LocalSourceStatus = {
   connected: boolean;
   roots: string[];
 };
+type DiagnosticState = "ready" | "warning" | "error";
+type DiagnosticCheck = {
+  id: string;
+  label: string;
+  state: DiagnosticState;
+  detail: string;
+  command?: string;
+};
+type SystemDiagnostics = {
+  platform: string;
+  address: string;
+  checks: DiagnosticCheck[];
+  sources: {
+    feishuConnected: boolean;
+    gitRoots: number;
+    documentRoots: number;
+  };
+};
 type FeishuToday = {
   date: string;
   calendar: Array<{ id: string; summary: string; start: string; end: string; rsvp?: string }>;
@@ -544,6 +562,9 @@ export default function Home() {
   const [pathInputs, setPathInputs] = useState<Record<LocalSourceId, string>>({ git: "", docs: "" });
   const [helperAvailable, setHelperAvailable] = useState(false);
   const [connectionBusy, setConnectionBusy] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(true);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const storageKey = `today-did:v2:${localDateKey()}`;
   const activeSource = baseSources.find((source) => source.id === activeSourceId) ?? null;
   const activeLocalSourceId = activeSourceId === "git" || activeSourceId === "docs" ? activeSourceId : null;
@@ -619,12 +640,25 @@ export default function Home() {
               ? (git.connected ? "connected" : "disconnected")
               : (docs.connected ? "connected" : "disconnected"),
         })));
+        try {
+          const result = await readCompanion<SystemDiagnostics>("/api/system/diagnostics");
+          if (controller.signal.aborted) return;
+          setDiagnostics(result);
+          if (result.checks.some((check) => check.state !== "ready")) setDiagnosticsOpen(true);
+        } catch {
+          if (!controller.signal.aborted) setDiagnosticsOpen(true);
+        } finally {
+          if (!controller.signal.aborted) setDiagnosticsLoading(false);
+        }
       } catch (error) {
         if ((error as Error).name !== "AbortError") {
           setHelperAvailable(false);
+          setDiagnosticsLoading(false);
           setFeishuStatus(null);
           setGitStatus(null);
           setDocsStatus(null);
+          setDiagnostics(null);
+          setDiagnosticsOpen(true);
         }
       }
     }
@@ -636,6 +670,34 @@ export default function Home() {
   const dayOverview = useMemo(() => buildDayOverview(items), [items]);
   const connectionCount = useMemo(() => sources.filter((source) => source.state === "connected" || source.state === "read").length, [sources]);
   const canGenerateReport = connectionCount > 0;
+  const diagnosticReadyCount = diagnostics?.checks.filter((check) => check.state === "ready").length ?? 0;
+
+  async function refreshDiagnostics(showToast = false) {
+    setDiagnosticsLoading(true);
+    try {
+      const result = await readCompanion<SystemDiagnostics>("/api/system/diagnostics");
+      setHelperAvailable(true);
+      setDiagnostics(result);
+      if (result.checks.some((check) => check.state !== "ready")) setDiagnosticsOpen(true);
+      if (showToast) setToast("环境自检已更新");
+    } catch {
+      setHelperAvailable(false);
+      setDiagnostics(null);
+      setDiagnosticsOpen(true);
+      if (showToast) setToast("本地数据助手未启动，请先运行 npm run dev:all");
+    } finally {
+      setDiagnosticsLoading(false);
+    }
+  }
+
+  async function copyDiagnosticCommand(command: string) {
+    try {
+      await navigator.clipboard.writeText(command);
+      setToast("修复命令已复制");
+    } catch {
+      setToast(`请手动执行：${command}`);
+    }
+  }
 
   async function previewSampleReport() {
     if (stage === "collecting") return;
@@ -963,6 +1025,54 @@ export default function Home() {
             </button>
           </div>
         ))}
+      </section>
+
+      <section className="diagnostics-card" aria-labelledby="diagnostics-title">
+        <button className="diagnostics-summary" type="button" onClick={() => setDiagnosticsOpen((current) => !current)} aria-expanded={diagnosticsOpen}>
+          <span>
+            <span className="diagnostics-kicker">首次使用自检</span>
+            <strong id="diagnostics-title">运行环境</strong>
+          </span>
+          <span className={`diagnostics-badge ${helperAvailable && diagnostics && diagnosticReadyCount === diagnostics.checks.length ? "diagnostics-badge-ready" : ""}`}>
+            {diagnosticsLoading ? "检测中" : !helperAvailable ? "助手未启动" : diagnostics ? `${diagnosticReadyCount}/${diagnostics.checks.length} 正常` : "等待检测"}
+          </span>
+          <span className="diagnostics-toggle" aria-hidden="true">{diagnosticsOpen ? "收起" : "查看"}</span>
+        </button>
+        {diagnosticsOpen ? (
+          <div className="diagnostics-detail">
+            <div className="diagnostics-toolbar">
+              <p>{diagnostics ? `${diagnostics.platform} · ${diagnostics.address}` : "检查启动环境、授权和本地工具。"}</p>
+              <button className="quiet-button" type="button" onClick={() => void refreshDiagnostics(true)} disabled={diagnosticsLoading}>
+                {diagnosticsLoading ? "检测中…" : "重新检测"}
+              </button>
+            </div>
+            {!helperAvailable ? (
+              <div className="diagnostic-item diagnostic-error">
+                <span className="diagnostic-state" aria-hidden="true" />
+                <div>
+                  <strong>本地数据助手未启动</strong>
+                  <p>先启动网页和本地助手，再重新检测。</p>
+                </div>
+                <button type="button" onClick={() => void copyDiagnosticCommand("npm run dev:all")}>复制启动命令</button>
+              </div>
+            ) : diagnostics ? (
+              <ul className="diagnostic-list">
+                {diagnostics.checks.map((check) => (
+                  <li className={`diagnostic-item diagnostic-${check.state}`} key={check.id}>
+                    <span className="diagnostic-state" aria-hidden="true" />
+                    <div>
+                      <strong>{check.label}</strong>
+                      <p>{check.detail}</p>
+                    </div>
+                    {check.command ? <button type="button" onClick={() => void copyDiagnosticCommand(check.command!)}>复制命令</button> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="diagnostics-empty">暂时无法读取自检结果，请重新检测。</p>
+            )}
+          </div>
+        ) : null}
       </section>
 
       {stage === "idle" ? (

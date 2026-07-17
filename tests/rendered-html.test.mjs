@@ -57,12 +57,15 @@ test("keeps the product metadata and responsive safeguards", async () => {
   assert.match(page, /\/api\/docs\/status/);
   assert.match(page, /\/api\/git\/today/);
   assert.match(page, /\/api\/docs\/today/);
+  assert.match(page, /\/api\/system\/diagnostics/);
   assert.match(page, /connectLocalSource/);
   assert.match(page, /同意并连接/);
   assert.match(page, /选择 Git 仓库/);
   assert.match(page, /添加此路径/);
   assert.match(page, /你已经成功链接 Git 仓库/);
   assert.match(page, /系统选择器不可用时可手动输入/);
+  assert.match(page, /首次使用自检/);
+  assert.match(page, /复制启动命令/);
   assert.match(page, /连接成功不代表已读取内容/);
   assert.match(page, /只有修改时间，尚未读取正文差异/);
   assert.match(page, /尚未提交的/);
