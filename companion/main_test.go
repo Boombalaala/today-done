@@ -27,8 +27,9 @@ type fakeProcessRunner struct {
 }
 
 type fakeFolderPicker struct {
-	path string
-	err  error
+	path         string
+	err          error
+	availableErr error
 }
 
 func (f fakeFolderPicker) Pick(_ context.Context, _ string) (string, error) {

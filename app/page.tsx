@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type SectionId = "completed" | "output" | "collaboration" | "blocker" | "next";
 type Confidence = "high" | "medium" | "low";
+type ManualField = "content" | "section" | "included" | "accepted";
 type AppStage = "idle" | "collecting" | "review" | "confirmed";
 type SourceState = "disconnected" | "checking" | "connected" | "reading" | "read" | "previewing" | "previewed" | "error";
 
@@ -16,6 +17,8 @@ type ReportItem = {
   confidence: Confidence;
   evidence: Evidence[];
   included: boolean;
+  manualFields?: ManualField[];
+  preserved?: boolean;
 };
 type CandidateItem = ReportItem & { reason: string };
 type Source = {
@@ -36,6 +39,24 @@ type LocalSourceId = "git" | "docs";
 type LocalSourceStatus = {
   connected: boolean;
   roots: string[];
+};
+type DiagnosticState = "ready" | "warning" | "error";
+type DiagnosticCheck = {
+  id: string;
+  label: string;
+  state: DiagnosticState;
+  detail: string;
+  command?: string;
+};
+type SystemDiagnostics = {
+  platform: string;
+  address: string;
+  checks: DiagnosticCheck[];
+  sources: {
+    feishuConnected: boolean;
+    gitRoots: number;
+    documentRoots: number;
+  };
 };
 type FeishuToday = {
   date: string;
@@ -88,8 +109,23 @@ type DocsToday = {
   errors: ActivityReadError[];
 };
 type ReadResult<T> = { data: T; error?: never } | { data?: never; error: Error };
+type StoredDraft = {
+  stage: AppStage;
+  items: ReportItem[];
+  candidates: CandidateItem[];
+  suppressedItemIds?: string[];
+  savedAt?: string;
+};
+type DraftHistoryEntry = {
+  dateKey: string;
+  stage: AppStage;
+  itemCount: number;
+  savedAt?: string;
+};
 
 const companionBaseUrl = "http://localhost:17619";
+const draftStoragePrefix = "today-did:v2:";
+const draftRetentionDays = 30;
 
 async function readCompanion<T>(path: string): Promise<T> {
   const response = await fetch(`${companionBaseUrl}${path}`);
@@ -274,6 +310,138 @@ function displayDate(date = new Date()) {
   }).format(date);
 }
 
+function dateFromKey(dateKey: string) {
+  return new Date(`${dateKey}T12:00:00`);
+}
+
+function displayDateKey(dateKey: string) {
+  return displayDate(dateFromKey(dateKey));
+}
+
+function displayHistoryDate(dateKey: string) {
+  return new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    weekday: "short",
+  }).format(dateFromKey(dateKey));
+}
+
+function parseStoredDraft(raw: string): StoredDraft | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredDraft>;
+    if (!Array.isArray(parsed.items) || !Array.isArray(parsed.candidates)) return null;
+    if (parsed.stage !== "review" && parsed.stage !== "confirmed") return null;
+    return parsed as StoredDraft;
+  } catch {
+    return null;
+  }
+}
+
+function cleanupDraftHistory(storage: Storage, now = new Date()) {
+  const cutoff = new Date(now);
+  cutoff.setHours(0, 0, 0, 0);
+  cutoff.setDate(cutoff.getDate() - (draftRetentionDays - 1));
+  const removals: string[] = [];
+  for (let index = 0; index < storage.length; index++) {
+    const key = storage.key(index);
+    if (!key?.startsWith(draftStoragePrefix)) continue;
+    const dateKey = key.slice(draftStoragePrefix.length);
+    const date = dateFromKey(dateKey);
+    if (Number.isNaN(date.getTime()) || date < cutoff) removals.push(key);
+  }
+  removals.forEach((key) => storage.removeItem(key));
+}
+
+function listDraftHistory(storage: Storage): DraftHistoryEntry[] {
+  const entries: DraftHistoryEntry[] = [];
+  for (let index = 0; index < storage.length; index++) {
+    const key = storage.key(index);
+    if (!key?.startsWith(draftStoragePrefix)) continue;
+    const dateKey = key.slice(draftStoragePrefix.length);
+    if (Number.isNaN(dateFromKey(dateKey).getTime())) continue;
+    const draft = parseStoredDraft(storage.getItem(key) ?? "");
+    if (!draft) continue;
+    entries.push({
+      dateKey,
+      stage: draft.stage,
+      itemCount: draft.items.filter((item) => item.included).length,
+      savedAt: draft.savedAt,
+    });
+  }
+  return entries.sort((left, right) => right.dateKey.localeCompare(left.dateKey));
+}
+
+function withManualField<T extends ReportItem>(item: T, field: ManualField): T {
+  const manualFields = item.manualFields?.includes(field)
+    ? item.manualFields
+    : [...(item.manualFields ?? []), field];
+  return { ...item, manualFields, preserved: false };
+}
+
+function mergeManualItem(fresh: ReportItem, existing: ReportItem): ReportItem {
+  const manualFields = existing.manualFields ?? [];
+  const keepsContent = manualFields.includes("content");
+  const keepsSection = manualFields.includes("section");
+  const keepsIncluded = manualFields.includes("included") || manualFields.includes("accepted");
+  return {
+    ...fresh,
+    title: keepsContent ? existing.title : fresh.title,
+    detail: keepsContent ? existing.detail : fresh.detail,
+    section: keepsSection ? existing.section : fresh.section,
+    included: keepsIncluded ? existing.included : fresh.included,
+    confidence: keepsContent || manualFields.includes("accepted") ? "high" : fresh.confidence,
+    manualFields,
+    preserved: false,
+  };
+}
+
+function mergeRegeneratedReport(
+  currentItems: ReportItem[],
+  freshItems: ReportItem[],
+  freshCandidates: CandidateItem[],
+  suppressedItemIds: string[],
+) {
+  const suppressed = new Set(suppressedItemIds);
+  const manuallyChanged = new Map(
+    currentItems
+      .filter((item) => (item.manualFields?.length ?? 0) > 0)
+      .map((item) => [item.id, item]),
+  );
+  const items: ReportItem[] = [];
+  const candidates: CandidateItem[] = [];
+  const refreshedIds = new Set<string>();
+  let preservedCount = 0;
+
+  for (const fresh of freshItems) {
+    if (suppressed.has(fresh.id)) continue;
+    const existing = manuallyChanged.get(fresh.id);
+    items.push(existing ? mergeManualItem(fresh, existing) : fresh);
+    if (existing) preservedCount++;
+    refreshedIds.add(fresh.id);
+  }
+
+  for (const fresh of freshCandidates) {
+    if (suppressed.has(fresh.id)) continue;
+    const existing = manuallyChanged.get(fresh.id);
+    if (existing?.manualFields?.includes("accepted")) {
+      items.push(mergeManualItem({ ...fresh, included: true }, existing));
+      preservedCount++;
+      refreshedIds.add(fresh.id);
+    } else {
+      candidates.push(fresh);
+    }
+  }
+
+  for (const existing of manuallyChanged.values()) {
+    if (suppressed.has(existing.id) || refreshedIds.has(existing.id)) continue;
+    items.push({ ...existing, preserved: true });
+    preservedCount++;
+  }
+
+  return { items, candidates, preservedCount };
+}
+
 function overviewTopic(title: string) {
   return title
     .replace(/^(完成|提交)/, "")
@@ -307,8 +475,8 @@ function buildDayOverview(items: ReportItem[]) {
   return "今天暂时没有足够证据生成一句话总览。";
 }
 
-function reportToText(items: ReportItem[]) {
-  const lines = [`Today, Done. · ${displayDate()}`, buildDayOverview(items), ""];
+function reportToText(items: ReportItem[], dateKey: string) {
+  const lines = [`Today, Done. · ${displayDateKey(dateKey)}`, buildDayOverview(items), ""];
   for (const section of sections) {
     const sectionItems = items.filter((item) => item.section === section.id && item.included);
     lines.push(section.label);
@@ -476,6 +644,7 @@ function reportFromGit(data: GitToday) {
       const files = group.commits.reduce((total, commit) => total + commit.files, 0);
       const insertions = group.commits.reduce((total, commit) => total + commit.insertions, 0);
       const deletions = group.commits.reduce((total, commit) => total + commit.deletions, 0);
+      const anchorCommit = group.commits[0];
       const latestCommit = group.commits[group.commits.length - 1];
       const subjects = group.commits.map((commit) => commit.subject).join("；");
       const evidence: Evidence[] = group.commits.map((commit) => ({
@@ -484,7 +653,7 @@ function reportFromGit(data: GitToday) {
       }));
       evidence.push({ source: "累计 Git diff", text: gitStats(files, insertions, deletions) });
       realItems.push({
-        id: `git-group-${latestCommit.hash}`,
+        id: `git-group-${anchorCommit.hash}`,
         section: "output",
         title: group.commits.length === 1 ? `提交“${latestCommit.subject}”` : `完成“${commitTheme(group, repository.name)}”相关开发（${group.commits.length} 次提交）`,
         detail: `${repository.name} · ${repository.branch} 分支 · ${gitStats(files, insertions, deletions)}${group.commits.length > 1 ? `。包含：${subjects}` : ""}`,
@@ -527,10 +696,12 @@ function candidatesFromDocs(data: DocsToday) {
 }
 
 export default function Home() {
+  const todayDateKey = localDateKey();
   const [stage, setStage] = useState<AppStage>("idle");
   const [sources, setSources] = useState<Source[]>(baseSources);
   const [items, setItems] = useState<ReportItem[]>([]);
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
+  const [suppressedItemIds, setSuppressedItemIds] = useState<string[]>([]);
   const [expandedEvidence, setExpandedEvidence] = useState<string[]>([]);
   const [candidateOpen, setCandidateOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -544,38 +715,62 @@ export default function Home() {
   const [pathInputs, setPathInputs] = useState<Record<LocalSourceId, string>>({ git: "", docs: "" });
   const [helperAvailable, setHelperAvailable] = useState(false);
   const [connectionBusy, setConnectionBusy] = useState(false);
-  const storageKey = `today-did:v2:${localDateKey()}`;
+  const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(true);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [selectedDateKey, setSelectedDateKey] = useState(todayDateKey);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyEntries, setHistoryEntries] = useState<DraftHistoryEntry[]>([]);
+  const skipDraftPersist = useRef<string | null>(null);
+  const storageKey = `${draftStoragePrefix}${selectedDateKey}`;
+  const viewingToday = selectedDateKey === todayDateKey;
   const activeSource = baseSources.find((source) => source.id === activeSourceId) ?? null;
   const activeLocalSourceId = activeSourceId === "git" || activeSourceId === "docs" ? activeSourceId : null;
   const activeLocalStatus = activeLocalSourceId === "git" ? gitStatus : activeLocalSourceId === "docs" ? docsStatus : null;
 
   useEffect(() => {
+    skipDraftPersist.current = storageKey;
     const timeout = window.setTimeout(() => {
+      cleanupDraftHistory(window.localStorage);
       const saved = window.localStorage.getItem(storageKey);
-      if (!saved) return;
-      try {
-        const parsed = JSON.parse(saved) as {
-          stage: AppStage;
-          items: ReportItem[];
-          candidates: CandidateItem[];
-        };
+      const parsed = saved ? parseStoredDraft(saved) : null;
+      setExpandedEvidence([]);
+      setCandidateOpen(false);
+      setEditingId(null);
+      if (parsed) {
         setStage(parsed.stage === "confirmed" ? "confirmed" : "review");
         setItems(parsed.items);
         setCandidates(parsed.candidates);
-      } catch {
+        setSuppressedItemIds(parsed.suppressedItemIds ?? []);
+      } else {
+        setStage("idle");
+        setItems([]);
+        setCandidates([]);
+        setSuppressedItemIds([]);
+      }
+      if (saved && !parsed) {
         window.localStorage.removeItem(storageKey);
       }
+      setHistoryEntries(listDraftHistory(window.localStorage));
     }, 0);
     return () => window.clearTimeout(timeout);
   }, [storageKey]);
 
   useEffect(() => {
+    if (skipDraftPersist.current === storageKey) {
+      skipDraftPersist.current = null;
+      return;
+    }
     if (stage !== "review" && stage !== "confirmed") return;
     window.localStorage.setItem(
       storageKey,
-      JSON.stringify({ stage, items, candidates, savedAt: new Date().toISOString() }),
+      JSON.stringify({ stage, items, candidates, suppressedItemIds, savedAt: new Date().toISOString() }),
     );
-  }, [stage, items, candidates, storageKey]);
+    const timeout = window.setTimeout(() => {
+      setHistoryEntries(listDraftHistory(window.localStorage));
+    }, 0);
+    return () => window.clearTimeout(timeout);
+  }, [stage, items, candidates, suppressedItemIds, storageKey]);
 
   useEffect(() => {
     if (!toast) return;
@@ -591,6 +786,15 @@ export default function Home() {
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [activeSourceId]);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setHistoryOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [historyOpen]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -619,12 +823,25 @@ export default function Home() {
               ? (git.connected ? "connected" : "disconnected")
               : (docs.connected ? "connected" : "disconnected"),
         })));
+        try {
+          const result = await readCompanion<SystemDiagnostics>("/api/system/diagnostics");
+          if (controller.signal.aborted) return;
+          setDiagnostics(result);
+          if (result.checks.some((check) => check.state !== "ready")) setDiagnosticsOpen(true);
+        } catch {
+          if (!controller.signal.aborted) setDiagnosticsOpen(true);
+        } finally {
+          if (!controller.signal.aborted) setDiagnosticsLoading(false);
+        }
       } catch (error) {
         if ((error as Error).name !== "AbortError") {
           setHelperAvailable(false);
+          setDiagnosticsLoading(false);
           setFeishuStatus(null);
           setGitStatus(null);
           setDocsStatus(null);
+          setDiagnostics(null);
+          setDiagnosticsOpen(true);
         }
       }
     }
@@ -636,6 +853,57 @@ export default function Home() {
   const dayOverview = useMemo(() => buildDayOverview(items), [items]);
   const connectionCount = useMemo(() => sources.filter((source) => source.state === "connected" || source.state === "read").length, [sources]);
   const canGenerateReport = connectionCount > 0;
+  const diagnosticReadyCount = diagnostics?.checks.filter((check) => check.state === "ready").length ?? 0;
+
+  async function refreshDiagnostics(showToast = false) {
+    setDiagnosticsLoading(true);
+    try {
+      const result = await readCompanion<SystemDiagnostics>("/api/system/diagnostics");
+      setHelperAvailable(true);
+      setDiagnostics(result);
+      if (result.checks.some((check) => check.state !== "ready")) setDiagnosticsOpen(true);
+      if (showToast) setToast("环境自检已更新");
+    } catch {
+      setHelperAvailable(false);
+      setDiagnostics(null);
+      setDiagnosticsOpen(true);
+      if (showToast) setToast("本地数据助手未启动，请先运行 npm run dev:all");
+    } finally {
+      setDiagnosticsLoading(false);
+    }
+  }
+
+  async function copyDiagnosticCommand(command: string) {
+    try {
+      await navigator.clipboard.writeText(command);
+      setToast("修复命令已复制");
+    } catch {
+      setToast(`请手动执行：${command}`);
+    }
+  }
+
+  function selectDraft(dateKey: string) {
+    setSelectedDateKey(dateKey);
+    setHistoryOpen(false);
+    setToast(dateKey === todayDateKey ? "已返回今天" : `已打开 ${displayHistoryDate(dateKey)} 的日报`);
+  }
+
+  function deleteDraft(dateKey: string) {
+    window.localStorage.removeItem(`${draftStoragePrefix}${dateKey}`);
+    setHistoryEntries(listDraftHistory(window.localStorage));
+    if (dateKey === selectedDateKey) {
+      if (dateKey === todayDateKey) {
+        skipDraftPersist.current = storageKey;
+        setStage("idle");
+        setItems([]);
+        setCandidates([]);
+        setSuppressedItemIds([]);
+      } else {
+        setSelectedDateKey(todayDateKey);
+      }
+    }
+    setToast(`已删除 ${displayHistoryDate(dateKey)} 的本地草稿`);
+  }
 
   async function previewSampleReport() {
     if (stage === "collecting") return;
@@ -836,8 +1104,9 @@ export default function Home() {
       } else if (docsResult?.error) failedSources.push("工作文档");
 
       if (successfulSources === 0) throw new Error("已连接的数据源暂时都无法读取");
-      setItems(realItems);
-      setCandidates(realCandidates);
+      const mergedReport = mergeRegeneratedReport(items, realItems, realCandidates, suppressedItemIds);
+      setItems(mergedReport.items);
+      setCandidates(mergedReport.candidates);
       setSources((current) => current.map((source) => {
         if (!connected[source.id as keyof typeof connected]) return source;
         const failed = source.id === "feishu" ? Boolean(feishuResult?.error) : source.id === "git" ? Boolean(gitResult?.error) : Boolean(docsResult?.error);
@@ -845,7 +1114,7 @@ export default function Home() {
       }));
       setStage("review");
       const documentCount = docsResult?.data?.documents.length ?? 0;
-      setToast(`已读取 ${successfulSources} 个数据源：${gitCommitCount} 个提交合并为 ${gitGroupCount} 项 Git 产出，${documentCount} 个文档活动${failedSources.length ? `；${failedSources.join("、")}读取不完整` : ""}`);
+      setToast(`已读取 ${successfulSources} 个数据源：${gitCommitCount} 个提交合并为 ${gitGroupCount} 项 Git 产出，${documentCount} 个文档活动${mergedReport.preservedCount ? `；保留 ${mergedReport.preservedCount} 项人工修改` : ""}${failedSources.length ? `；${failedSources.join("、")}读取不完整` : ""}`);
     } catch (error) {
       setSources((current) => current.map((source) => connected[source.id as keyof typeof connected] ? { ...source, state: "error" } : source));
       setStage("idle");
@@ -858,7 +1127,9 @@ export default function Home() {
   }
 
   function toggleIncluded(id: string) {
-    setItems((current) => current.map((item) => item.id === id ? { ...item, included: !item.included } : item));
+    setItems((current) => current.map((item) => item.id === id
+      ? withManualField({ ...item, included: !item.included }, "included")
+      : item));
     setStage("review");
   }
 
@@ -871,43 +1142,50 @@ export default function Home() {
   function saveEdit(id: string) {
     const title = editingTitle.trim();
     if (!title) return;
-    setItems((current) => current.map((item) => item.id === id ? {
-      ...item,
-      title,
-      detail: editingDetail.trim(),
-      confidence: "high",
-    } : item));
+    setItems((current) => current.map((item) => item.id === id
+      ? withManualField({
+          ...item,
+          title,
+          detail: editingDetail.trim(),
+          confidence: "high",
+        }, "content")
+      : item));
     setEditingId(null);
     setStage("review");
     setToast("修改已保存");
   }
 
   function moveItem(id: string, section: SectionId) {
-    setItems((current) => current.map((item) => item.id === id ? { ...item, section } : item));
+    setItems((current) => current.map((item) => item.id === id
+      ? withManualField({ ...item, section }, "section")
+      : item));
     setStage("review");
   }
 
   function removeItem(id: string) {
     setItems((current) => current.filter((item) => item.id !== id));
+    setSuppressedItemIds((current) => current.includes(id) ? current : [...current, id]);
     setEditingId(null);
     setStage("review");
     setToast("已从日报移除，原始证据仍然保留");
   }
 
   function includeCandidate(candidate: CandidateItem) {
-    setItems((current) => [...current, { ...candidate, included: true, confidence: "high" }]);
+    setItems((current) => [...current, withManualField({ ...candidate, included: true, confidence: "high" }, "accepted")]);
     setCandidates((current) => current.filter((item) => item.id !== candidate.id));
+    setSuppressedItemIds((current) => current.filter((id) => id !== candidate.id));
     setStage("review");
     setToast("已加入日报，并标记为人工确认");
   }
 
   function ignoreCandidate(id: string) {
     setCandidates((current) => current.filter((item) => item.id !== id));
-    setToast("本次已忽略");
+    setSuppressedItemIds((current) => current.includes(id) ? current : [...current, id]);
+    setToast("已忽略；重新生成时不会再次出现");
   }
 
   async function confirmReport() {
-    const text = reportToText(items);
+    const text = reportToText(items, selectedDateKey);
     try {
       await navigator.clipboard.writeText(text);
       setToast("今日总结已保存并复制到剪贴板");
@@ -926,7 +1204,38 @@ export default function Home() {
           <span className="brand-dot" aria-hidden="true" />
           <span className="brand-name">Today, Done.</span>
         </div>
-        <p className="date-label">{displayDate()}</p>
+        <div className="history-control">
+          <button className="date-label date-button" type="button" onClick={() => setHistoryOpen((current) => !current)} aria-expanded={historyOpen} aria-controls="draft-history-panel">
+            <span>{displayDateKey(selectedDateKey)}</span>
+            <small>{viewingToday ? "历史日报" : "正在查看历史"}</small>
+          </button>
+          {historyOpen ? (
+            <section className="history-panel" id="draft-history-panel" aria-label="最近30天日报">
+              <div className="history-heading">
+                <div>
+                  <strong>最近30天</strong>
+                  <span>草稿只保存在当前设备</span>
+                </div>
+                {!viewingToday ? <button type="button" onClick={() => selectDraft(todayDateKey)}>返回今天</button> : null}
+              </div>
+              {historyEntries.length > 0 ? (
+                <ul className="history-list">
+                  {historyEntries.map((entry) => (
+                    <li className={entry.dateKey === selectedDateKey ? "history-selected" : ""} key={entry.dateKey}>
+                      <button className="history-open" type="button" onClick={() => selectDraft(entry.dateKey)}>
+                        <strong>{displayHistoryDate(entry.dateKey)}</strong>
+                        <span>{entry.itemCount} 项工作 · {entry.stage === "confirmed" ? "已确认" : "草稿"}</span>
+                      </button>
+                      <button className="history-delete" type="button" onClick={() => deleteDraft(entry.dateKey)} aria-label={`删除 ${displayHistoryDate(entry.dateKey)} 的日报`}>删除</button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="history-empty">还没有历史日报。生成并确认今天的总结后会出现在这里。</p>
+              )}
+            </section>
+          ) : null}
+        </div>
       </header>
 
       <section className="hero" aria-labelledby="hero-title">
@@ -938,13 +1247,13 @@ export default function Home() {
           </p>
         </div>
         <div className="hero-action">
-          <button className="primary-button" type="button" onClick={canGenerateReport ? generateRealReport : () => setActiveSourceId("feishu")} disabled={stage === "collecting"}>
-            {stage === "collecting" ? "正在整理今天…" : canGenerateReport ? "生成今日总结" : connectionCount > 0 ? "继续连接数据源" : "连接数据源"}
+          <button className="primary-button" type="button" onClick={!viewingToday ? () => selectDraft(todayDateKey) : canGenerateReport ? generateRealReport : () => setActiveSourceId("feishu")} disabled={stage === "collecting"}>
+            {!viewingToday ? "返回今天" : stage === "collecting" ? "正在整理今天…" : canGenerateReport ? "生成今日总结" : connectionCount > 0 ? "继续连接数据源" : "连接数据源"}
           </button>
-          <button className="secondary-button" type="button" onClick={previewSampleReport} disabled={stage === "collecting"}>
-            {stage === "collecting" ? "正在生成示例…" : stage === "idle" ? "查看示例总结" : "重新预览示例"}
+          <button className="secondary-button" type="button" onClick={!viewingToday ? () => setHistoryOpen(true) : previewSampleReport} disabled={stage === "collecting"}>
+            {!viewingToday ? "查看其他日期" : stage === "collecting" ? "正在生成示例…" : stage === "idle" ? "查看示例总结" : "重新预览示例"}
           </button>
-          <p className="privacy-note">当前 {connectionCount}/3 已连接 · 示例不会读取真实数据</p>
+          <p className="privacy-note">{viewingToday ? `当前 ${connectionCount}/3 已连接 · 示例不会读取真实数据` : "历史日报不会重新读取数据源"}</p>
         </div>
       </section>
 
@@ -963,6 +1272,54 @@ export default function Home() {
             </button>
           </div>
         ))}
+      </section>
+
+      <section className="diagnostics-card" aria-labelledby="diagnostics-title">
+        <button className="diagnostics-summary" type="button" onClick={() => setDiagnosticsOpen((current) => !current)} aria-expanded={diagnosticsOpen}>
+          <span>
+            <span className="diagnostics-kicker">首次使用自检</span>
+            <strong id="diagnostics-title">运行环境</strong>
+          </span>
+          <span className={`diagnostics-badge ${helperAvailable && diagnostics && diagnosticReadyCount === diagnostics.checks.length ? "diagnostics-badge-ready" : ""}`}>
+            {diagnosticsLoading ? "检测中" : !helperAvailable ? "助手未启动" : diagnostics ? `${diagnosticReadyCount}/${diagnostics.checks.length} 正常` : "等待检测"}
+          </span>
+          <span className="diagnostics-toggle" aria-hidden="true">{diagnosticsOpen ? "收起" : "查看"}</span>
+        </button>
+        {diagnosticsOpen ? (
+          <div className="diagnostics-detail">
+            <div className="diagnostics-toolbar">
+              <p>{diagnostics ? `${diagnostics.platform} · ${diagnostics.address}` : "检查启动环境、授权和本地工具。"}</p>
+              <button className="quiet-button" type="button" onClick={() => void refreshDiagnostics(true)} disabled={diagnosticsLoading}>
+                {diagnosticsLoading ? "检测中…" : "重新检测"}
+              </button>
+            </div>
+            {!helperAvailable ? (
+              <div className="diagnostic-item diagnostic-error">
+                <span className="diagnostic-state" aria-hidden="true" />
+                <div>
+                  <strong>本地数据助手未启动</strong>
+                  <p>先启动网页和本地助手，再重新检测。</p>
+                </div>
+                <button type="button" onClick={() => void copyDiagnosticCommand("npm run dev:all")}>复制启动命令</button>
+              </div>
+            ) : diagnostics ? (
+              <ul className="diagnostic-list">
+                {diagnostics.checks.map((check) => (
+                  <li className={`diagnostic-item diagnostic-${check.state}`} key={check.id}>
+                    <span className="diagnostic-state" aria-hidden="true" />
+                    <div>
+                      <strong>{check.label}</strong>
+                      <p>{check.detail}</p>
+                    </div>
+                    {check.command ? <button type="button" onClick={() => void copyDiagnosticCommand(check.command!)}>复制命令</button> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="diagnostics-empty">暂时无法读取自检结果，请重新检测。</p>
+            )}
+          </div>
+        ) : null}
       </section>
 
       {stage === "idle" ? (
@@ -1053,7 +1410,11 @@ export default function Home() {
                                 <div className="item-copy">
                                   <div className="item-title-row">
                                     <h4>{item.title}</h4>
-                                    <span className={`confidence confidence-${item.confidence}`}>{confidenceLabels[item.confidence]}</span>
+                                    <div className="item-badges">
+                                      {item.preserved ? <span className="preserved-badge">本次未重新发现</span> : null}
+                                      {(item.manualFields?.length ?? 0) > 0 ? <span className="manual-badge">人工修改</span> : null}
+                                      <span className={`confidence confidence-${item.confidence}`}>{confidenceLabels[item.confidence]}</span>
+                                    </div>
                                   </div>
                                   {item.detail ? <p>{item.detail}</p> : null}
                                 </div>

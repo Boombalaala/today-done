@@ -48,6 +48,11 @@ func (p nativeFolderPicker) Pick(ctx context.Context, prompt string) (string, er
 	return path, nil
 }
 
+func (p nativeFolderPicker) Available() error {
+	_, _, err := p.command("")
+	return err
+}
+
 func (p nativeFolderPicker) command(prompt string) (string, []string, error) {
 	switch p.goos {
 	case "darwin":
