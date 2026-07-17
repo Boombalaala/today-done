@@ -26,6 +26,15 @@ type fakeProcessRunner struct {
 	gitRoot string
 }
 
+type fakeFolderPicker struct {
+	path string
+	err  error
+}
+
+func (f fakeFolderPicker) Pick(_ context.Context, _ string) (string, error) {
+	return f.path, f.err
+}
+
 func (f fakeProcessRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
 	if name == "git" && len(args) >= 4 && args[len(args)-2] == "rev-parse" && args[len(args)-1] == "--show-toplevel" {
 		return []byte(f.gitRoot + "\n"), nil
@@ -204,5 +213,48 @@ func TestLocalSourceStatusUsesEmptyArray(t *testing.T) {
 	}
 	if string(data) != `{"connected":false,"roots":[]}` {
 		t.Fatalf("expected a stable empty roots array, got %s", data)
+	}
+}
+
+func TestFolderPickerConnectsSelectedDirectory(t *testing.T) {
+	docsRoot := t.TempDir()
+	srv := &server{
+		runner:    fakeRunner{},
+		picker:    fakeFolderPicker{path: docsRoot},
+		statePath: filepath.Join(t.TempDir(), "state.json"),
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/docs/pick", nil)
+	srv.routes().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("picker connect failed: %d %s", recorder.Code, recorder.Body.String())
+	}
+	state, err := srv.loadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedDocsRoot, err := filepath.EvalSymlinks(docsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.DocRoots) != 1 || state.DocRoots[0] != resolvedDocsRoot {
+		t.Fatalf("unexpected document roots: %#v", state.DocRoots)
+	}
+}
+
+func TestFolderPickerUnavailableFallsBackToManualPath(t *testing.T) {
+	srv := &server{
+		runner:    fakeRunner{},
+		picker:    fakeFolderPicker{err: errFolderPickerUnavailable},
+		statePath: filepath.Join(t.TempDir(), "state.json"),
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/docs/pick", nil)
+	srv.routes().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "手动输入绝对路径") {
+		t.Fatalf("expected manual path guidance, got %s", recorder.Body.String())
 	}
 }
