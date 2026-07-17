@@ -73,6 +73,7 @@ type localState struct {
 type server struct {
 	runner    commandRunner
 	process   processRunner
+	picker    folderPicker
 	statePath string
 	mu        sync.Mutex
 }
@@ -149,7 +150,13 @@ func main() {
 		statePath = stateFile
 	}
 
-	srv := &server{runner: larkRunner{}, process: localProcessRunner{}, statePath: statePath}
+	process := localProcessRunner{}
+	srv := &server{
+		runner:    larkRunner{},
+		process:   process,
+		picker:    newNativeFolderPicker(process),
+		statePath: statePath,
+	}
 	httpServer := &http.Server{
 		Addr:              address,
 		Handler:           srv.routes(),
@@ -303,12 +310,16 @@ func (s *server) connectLocalSource(w http.ResponseWriter, r *http.Request, kind
 	if pickerPrompt != "" {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 		defer cancel()
-		output, err := s.processRunner().Run(ctx, "osascript", "-e", fmt.Sprintf(`POSIX path of (choose folder with prompt %q)`, pickerPrompt))
+		selectedPath, err := s.folderPicker().Pick(ctx, pickerPrompt)
 		if err != nil {
+			if errors.Is(err, errFolderPickerUnavailable) {
+				writeError(w, http.StatusNotImplemented, "PICKER_UNAVAILABLE", "当前系统没有可用的图形目录选择器，请手动输入绝对路径")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "PICK_CANCELLED", "没有选择文件夹")
 			return
 		}
-		path = strings.TrimSpace(string(output))
+		path = selectedPath
 	} else {
 		var request pathRequest
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
@@ -441,6 +452,13 @@ func (s *server) processRunner() processRunner {
 		return s.process
 	}
 	return localProcessRunner{}
+}
+
+func (s *server) folderPicker() folderPicker {
+	if s.picker != nil {
+		return s.picker
+	}
+	return newNativeFolderPicker(s.processRunner())
 }
 
 func (s *server) validateLocalRoot(ctx context.Context, kind, rawPath string) (string, error) {

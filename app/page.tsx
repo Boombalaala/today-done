@@ -1180,13 +1180,13 @@ export default function Home() {
                     autoComplete="off"
                     value={pathInputs[activeLocalSourceId]}
                     onChange={(event) => setPathInputs((current) => ({ ...current, [activeLocalSourceId]: event.target.value }))}
-                    placeholder={activeLocalSourceId === "git" ? "/Users/你的名字/work/project" : "/Users/你的名字/Documents/work"}
+                    placeholder={activeLocalSourceId === "git" ? "/work/project 或 C:\\work\\project" : "/Documents/work 或 C:\\Documents\\work"}
                     aria-describedby={`${activeLocalSourceId}-path-help`}
                   />
                   <button className="quiet-button" type="button" onClick={() => void connectLocalSource(activeLocalSourceId, "manual")} disabled={connectionBusy || !helperAvailable}>添加此路径</button>
                 </div>
                 <p className="path-helper" id={`${activeLocalSourceId}-path-help`}>
-                  {activeLocalSourceId === "git" ? "子目录会自动归一到仓库根目录。" : "只授权这个文件夹，不自动扩展到它的上级目录。"}
+                  {activeLocalSourceId === "git" ? "子目录会自动归一到仓库根目录；系统选择器不可用时可手动输入。" : "只授权这个文件夹；系统选择器不可用时可手动输入。"}
                 </p>
                 {activeLocalStatus?.roots.length ? (
                   <ul className="authorized-roots" aria-label="已授权目录">
