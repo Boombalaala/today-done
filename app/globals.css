@@ -627,6 +627,7 @@ a:focus-visible {
 
 .item-copy { min-width: 0; flex: 1; }
 .item-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
+.item-badges { display: flex; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .item-title-row h4,
 .candidate-item h4 {
   margin: 0;
@@ -647,6 +648,10 @@ a:focus-visible {
 .confidence-high { background: var(--green-soft); color: var(--green); }
 .confidence-medium { background: var(--amber-soft); color: var(--amber); }
 .confidence-low { background: var(--surface-soft); color: var(--ink-faint); }
+.manual-badge,
+.preserved-badge { border-radius: 999px; padding: 3px 8px; font-size: 11px; font-weight: 720; }
+.manual-badge { background: var(--blue-soft); color: var(--blue); }
+.preserved-badge { background: var(--amber-soft); color: var(--amber); }
 
 .item-toolbar {
   display: flex;
@@ -1039,6 +1044,7 @@ a:focus-visible {
   .report-heading h2 { font-size: 28px; }
   .item-main { gap: 8px; padding-right: 14px; padding-left: 14px; }
   .item-title-row { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .item-badges { justify-content: flex-start; }
   .item-toolbar { flex-wrap: wrap; padding-left: 50px; }
   .item-toolbar button,
   .item-toolbar select { min-height: 44px; }

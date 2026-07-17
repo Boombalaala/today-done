@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 type SectionId = "completed" | "output" | "collaboration" | "blocker" | "next";
 type Confidence = "high" | "medium" | "low";
+type ManualField = "content" | "section" | "included" | "accepted";
 type AppStage = "idle" | "collecting" | "review" | "confirmed";
 type SourceState = "disconnected" | "checking" | "connected" | "reading" | "read" | "previewing" | "previewed" | "error";
 
@@ -16,6 +17,8 @@ type ReportItem = {
   confidence: Confidence;
   evidence: Evidence[];
   included: boolean;
+  manualFields?: ManualField[];
+  preserved?: boolean;
 };
 type CandidateItem = ReportItem & { reason: string };
 type Source = {
@@ -110,6 +113,7 @@ type StoredDraft = {
   stage: AppStage;
   items: ReportItem[];
   candidates: CandidateItem[];
+  suppressedItemIds?: string[];
   savedAt?: string;
 };
 type DraftHistoryEntry = {
@@ -368,6 +372,76 @@ function listDraftHistory(storage: Storage): DraftHistoryEntry[] {
   return entries.sort((left, right) => right.dateKey.localeCompare(left.dateKey));
 }
 
+function withManualField<T extends ReportItem>(item: T, field: ManualField): T {
+  const manualFields = item.manualFields?.includes(field)
+    ? item.manualFields
+    : [...(item.manualFields ?? []), field];
+  return { ...item, manualFields, preserved: false };
+}
+
+function mergeManualItem(fresh: ReportItem, existing: ReportItem): ReportItem {
+  const manualFields = existing.manualFields ?? [];
+  const keepsContent = manualFields.includes("content");
+  const keepsSection = manualFields.includes("section");
+  const keepsIncluded = manualFields.includes("included") || manualFields.includes("accepted");
+  return {
+    ...fresh,
+    title: keepsContent ? existing.title : fresh.title,
+    detail: keepsContent ? existing.detail : fresh.detail,
+    section: keepsSection ? existing.section : fresh.section,
+    included: keepsIncluded ? existing.included : fresh.included,
+    confidence: keepsContent || manualFields.includes("accepted") ? "high" : fresh.confidence,
+    manualFields,
+    preserved: false,
+  };
+}
+
+function mergeRegeneratedReport(
+  currentItems: ReportItem[],
+  freshItems: ReportItem[],
+  freshCandidates: CandidateItem[],
+  suppressedItemIds: string[],
+) {
+  const suppressed = new Set(suppressedItemIds);
+  const manuallyChanged = new Map(
+    currentItems
+      .filter((item) => (item.manualFields?.length ?? 0) > 0)
+      .map((item) => [item.id, item]),
+  );
+  const items: ReportItem[] = [];
+  const candidates: CandidateItem[] = [];
+  const refreshedIds = new Set<string>();
+  let preservedCount = 0;
+
+  for (const fresh of freshItems) {
+    if (suppressed.has(fresh.id)) continue;
+    const existing = manuallyChanged.get(fresh.id);
+    items.push(existing ? mergeManualItem(fresh, existing) : fresh);
+    if (existing) preservedCount++;
+    refreshedIds.add(fresh.id);
+  }
+
+  for (const fresh of freshCandidates) {
+    if (suppressed.has(fresh.id)) continue;
+    const existing = manuallyChanged.get(fresh.id);
+    if (existing?.manualFields?.includes("accepted")) {
+      items.push(mergeManualItem({ ...fresh, included: true }, existing));
+      preservedCount++;
+      refreshedIds.add(fresh.id);
+    } else {
+      candidates.push(fresh);
+    }
+  }
+
+  for (const existing of manuallyChanged.values()) {
+    if (suppressed.has(existing.id) || refreshedIds.has(existing.id)) continue;
+    items.push({ ...existing, preserved: true });
+    preservedCount++;
+  }
+
+  return { items, candidates, preservedCount };
+}
+
 function overviewTopic(title: string) {
   return title
     .replace(/^(完成|提交)/, "")
@@ -570,6 +644,7 @@ function reportFromGit(data: GitToday) {
       const files = group.commits.reduce((total, commit) => total + commit.files, 0);
       const insertions = group.commits.reduce((total, commit) => total + commit.insertions, 0);
       const deletions = group.commits.reduce((total, commit) => total + commit.deletions, 0);
+      const anchorCommit = group.commits[0];
       const latestCommit = group.commits[group.commits.length - 1];
       const subjects = group.commits.map((commit) => commit.subject).join("；");
       const evidence: Evidence[] = group.commits.map((commit) => ({
@@ -578,7 +653,7 @@ function reportFromGit(data: GitToday) {
       }));
       evidence.push({ source: "累计 Git diff", text: gitStats(files, insertions, deletions) });
       realItems.push({
-        id: `git-group-${latestCommit.hash}`,
+        id: `git-group-${anchorCommit.hash}`,
         section: "output",
         title: group.commits.length === 1 ? `提交“${latestCommit.subject}”` : `完成“${commitTheme(group, repository.name)}”相关开发（${group.commits.length} 次提交）`,
         detail: `${repository.name} · ${repository.branch} 分支 · ${gitStats(files, insertions, deletions)}${group.commits.length > 1 ? `。包含：${subjects}` : ""}`,
@@ -626,6 +701,7 @@ export default function Home() {
   const [sources, setSources] = useState<Source[]>(baseSources);
   const [items, setItems] = useState<ReportItem[]>([]);
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
+  const [suppressedItemIds, setSuppressedItemIds] = useState<string[]>([]);
   const [expandedEvidence, setExpandedEvidence] = useState<string[]>([]);
   const [candidateOpen, setCandidateOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -665,10 +741,12 @@ export default function Home() {
         setStage(parsed.stage === "confirmed" ? "confirmed" : "review");
         setItems(parsed.items);
         setCandidates(parsed.candidates);
+        setSuppressedItemIds(parsed.suppressedItemIds ?? []);
       } else {
         setStage("idle");
         setItems([]);
         setCandidates([]);
+        setSuppressedItemIds([]);
       }
       if (saved && !parsed) {
         window.localStorage.removeItem(storageKey);
@@ -686,13 +764,13 @@ export default function Home() {
     if (stage !== "review" && stage !== "confirmed") return;
     window.localStorage.setItem(
       storageKey,
-      JSON.stringify({ stage, items, candidates, savedAt: new Date().toISOString() }),
+      JSON.stringify({ stage, items, candidates, suppressedItemIds, savedAt: new Date().toISOString() }),
     );
     const timeout = window.setTimeout(() => {
       setHistoryEntries(listDraftHistory(window.localStorage));
     }, 0);
     return () => window.clearTimeout(timeout);
-  }, [stage, items, candidates, storageKey]);
+  }, [stage, items, candidates, suppressedItemIds, storageKey]);
 
   useEffect(() => {
     if (!toast) return;
@@ -819,6 +897,7 @@ export default function Home() {
         setStage("idle");
         setItems([]);
         setCandidates([]);
+        setSuppressedItemIds([]);
       } else {
         setSelectedDateKey(todayDateKey);
       }
@@ -1025,8 +1104,9 @@ export default function Home() {
       } else if (docsResult?.error) failedSources.push("工作文档");
 
       if (successfulSources === 0) throw new Error("已连接的数据源暂时都无法读取");
-      setItems(realItems);
-      setCandidates(realCandidates);
+      const mergedReport = mergeRegeneratedReport(items, realItems, realCandidates, suppressedItemIds);
+      setItems(mergedReport.items);
+      setCandidates(mergedReport.candidates);
       setSources((current) => current.map((source) => {
         if (!connected[source.id as keyof typeof connected]) return source;
         const failed = source.id === "feishu" ? Boolean(feishuResult?.error) : source.id === "git" ? Boolean(gitResult?.error) : Boolean(docsResult?.error);
@@ -1034,7 +1114,7 @@ export default function Home() {
       }));
       setStage("review");
       const documentCount = docsResult?.data?.documents.length ?? 0;
-      setToast(`已读取 ${successfulSources} 个数据源：${gitCommitCount} 个提交合并为 ${gitGroupCount} 项 Git 产出，${documentCount} 个文档活动${failedSources.length ? `；${failedSources.join("、")}读取不完整` : ""}`);
+      setToast(`已读取 ${successfulSources} 个数据源：${gitCommitCount} 个提交合并为 ${gitGroupCount} 项 Git 产出，${documentCount} 个文档活动${mergedReport.preservedCount ? `；保留 ${mergedReport.preservedCount} 项人工修改` : ""}${failedSources.length ? `；${failedSources.join("、")}读取不完整` : ""}`);
     } catch (error) {
       setSources((current) => current.map((source) => connected[source.id as keyof typeof connected] ? { ...source, state: "error" } : source));
       setStage("idle");
@@ -1047,7 +1127,9 @@ export default function Home() {
   }
 
   function toggleIncluded(id: string) {
-    setItems((current) => current.map((item) => item.id === id ? { ...item, included: !item.included } : item));
+    setItems((current) => current.map((item) => item.id === id
+      ? withManualField({ ...item, included: !item.included }, "included")
+      : item));
     setStage("review");
   }
 
@@ -1060,39 +1142,46 @@ export default function Home() {
   function saveEdit(id: string) {
     const title = editingTitle.trim();
     if (!title) return;
-    setItems((current) => current.map((item) => item.id === id ? {
-      ...item,
-      title,
-      detail: editingDetail.trim(),
-      confidence: "high",
-    } : item));
+    setItems((current) => current.map((item) => item.id === id
+      ? withManualField({
+          ...item,
+          title,
+          detail: editingDetail.trim(),
+          confidence: "high",
+        }, "content")
+      : item));
     setEditingId(null);
     setStage("review");
     setToast("修改已保存");
   }
 
   function moveItem(id: string, section: SectionId) {
-    setItems((current) => current.map((item) => item.id === id ? { ...item, section } : item));
+    setItems((current) => current.map((item) => item.id === id
+      ? withManualField({ ...item, section }, "section")
+      : item));
     setStage("review");
   }
 
   function removeItem(id: string) {
     setItems((current) => current.filter((item) => item.id !== id));
+    setSuppressedItemIds((current) => current.includes(id) ? current : [...current, id]);
     setEditingId(null);
     setStage("review");
     setToast("已从日报移除，原始证据仍然保留");
   }
 
   function includeCandidate(candidate: CandidateItem) {
-    setItems((current) => [...current, { ...candidate, included: true, confidence: "high" }]);
+    setItems((current) => [...current, withManualField({ ...candidate, included: true, confidence: "high" }, "accepted")]);
     setCandidates((current) => current.filter((item) => item.id !== candidate.id));
+    setSuppressedItemIds((current) => current.filter((id) => id !== candidate.id));
     setStage("review");
     setToast("已加入日报，并标记为人工确认");
   }
 
   function ignoreCandidate(id: string) {
     setCandidates((current) => current.filter((item) => item.id !== id));
-    setToast("本次已忽略");
+    setSuppressedItemIds((current) => current.includes(id) ? current : [...current, id]);
+    setToast("已忽略；重新生成时不会再次出现");
   }
 
   async function confirmReport() {
@@ -1321,7 +1410,11 @@ export default function Home() {
                                 <div className="item-copy">
                                   <div className="item-title-row">
                                     <h4>{item.title}</h4>
-                                    <span className={`confidence confidence-${item.confidence}`}>{confidenceLabels[item.confidence]}</span>
+                                    <div className="item-badges">
+                                      {item.preserved ? <span className="preserved-badge">本次未重新发现</span> : null}
+                                      {(item.manualFields?.length ?? 0) > 0 ? <span className="manual-badge">人工修改</span> : null}
+                                      <span className={`confidence confidence-${item.confidence}`}>{confidenceLabels[item.confidence]}</span>
+                                    </div>
                                   </div>
                                   {item.detail ? <p>{item.detail}</p> : null}
                                 </div>
